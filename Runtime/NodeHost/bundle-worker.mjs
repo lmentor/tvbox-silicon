@@ -2,11 +2,15 @@ import os from 'node:os';
 import { Worker } from 'node:worker_threads';
 import { log, thrownText } from './diagnostics.mjs';
 
-// Match the upstream override while rejecting values V8 cannot use as a limit.
-export function bundleHeapLimit(memory = os.totalmem(), override = process.env.YINGXIA_NODE_HEAP_MB) {
+// Embedded Node shares the app's memory budget with pictures, playback and the
+// other interpreters. Device physical RAM is not an allowance for one bundle.
+// The native launcher marks this explicitly; iOS Node can identify as "darwin".
+// Keep the desktop policy and the explicit diagnostic override unchanged.
+export function bundleHeapLimit(memory = os.totalmem(), override = process.env.YINGXIA_NODE_HEAP_MB,
+    mobile = process.argv.includes('--yingxia-mobile')) {
     const requested = Number(override);
     return Number.isFinite(requested) && requested >= 1 ? Math.round(requested)
-        : Math.round(Math.min(768, Math.max(256, memory / 2 ** 20 / 8)));
+        : mobile ? 192 : Math.round(Math.min(768, Math.max(256, memory / 2 ** 20 / 8)));
 }
 
 export class BundleWorker {

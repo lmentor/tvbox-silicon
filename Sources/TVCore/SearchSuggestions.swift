@@ -3,7 +3,7 @@ import Foundation
 /// Titles to offer while someone types a search, as FongMi's TV search does. iQiyi's suggestion service matches pinyin
 /// initials ("xyj"), full pinyin ("qingyunian") or a few characters to real titles ("西游记", "庆余年"), so a remote needs only
 /// a few letters; choosing a title then searches the sources for exactly that, which they match far better than a
-/// fragment. 360kan's chart fills the list before anything is typed. Both are unofficial endpoints: any failure is an
+/// fragment. Douban's real-time chart fills the list before anything is typed. Both are unofficial endpoints: any failure is an
 /// empty list, and what was typed is never logged.
 public enum SearchSuggestions {
     public static let limit = 8
@@ -19,9 +19,12 @@ public enum SearchSuggestions {
 
     /// What is popular now, for an empty search field.
     public static func trending(session: URLSession = .shared) async -> [String] {
-        guard let url = URL(string: "https://api.web.360kan.com/v1/rank?cat=1"),
-              let data = await fetch(url, headers: ["Referer": "https://www.360kan.com/rank/general"], session: session) else { return [] }
-        return titles(in: data, key: "title")
+        guard let url = URL(string: "https://m.douban.com/rexxar/api/v2/subject_collection/subject_real_time_hotest/items?start=0&count=20"),
+              let data = await fetch(url, headers: ["Referer": DoubanCatalog.referer, "Cache-Control": "no-cache"],
+                                     cachePolicy: .reloadIgnoringLocalCacheData, session: session),
+              let items = try? DoubanCatalog.parse(data) else { return [] }
+        var seen = Set<String>()
+        return Array(items.map(\.title).filter { seen.insert($0).inserted }.prefix(limit))
     }
 
     /// The titles in a `{"data": [{key: …}]}` answer, trimmed, without blanks or repeats, at most `limit`.
@@ -35,8 +38,9 @@ public enum SearchSuggestions {
     }
 
     /// A short wait: a suggestion that arrives after the next keystroke is no use.
-    private static func fetch(_ url: URL, headers: [String: String] = [:], session: URLSession) async -> Data? {
-        var request = URLRequest(url: url, timeoutInterval: 5)
+    private static func fetch(_ url: URL, headers: [String: String] = [:],
+                              cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy, session: URLSession) async -> Data? {
+        var request = URLRequest(url: url, cachePolicy: cachePolicy, timeoutInterval: 5)
         request.setValue(HTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
         guard let (data, response) = try? await session.data(for: request),

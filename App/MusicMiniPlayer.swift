@@ -20,9 +20,8 @@ struct MusicArtwork: View {
 }
 
 #if os(iOS)
-/// The player as a strip above the tab bar, as in Music: cover, title and artist, play and next.
-/// It is always the same height; the lyrics and everything else are on the Now Playing screen,
-/// which a tap opens. `inline` is the narrower form beside a minimized tab bar.
+/// The player as a strip above the tab bar: cover, title, the current lyric, play and next.
+/// `inline` is the narrower form beside a minimized tab bar.
 struct MusicMiniPlayer: View {
     @Environment(Store.self) private var store
     var inline = false
@@ -61,8 +60,8 @@ struct MusicMiniPlayer: View {
                     Text(music.track?.title ?? "").font(.subheadline.weight(.semibold)).lineLimit(1)
                     if let failure = music.failure {
                         Text(failure).font(.caption).foregroundStyle(Brand.amber).lineLimit(1)
-                    } else if !inline {
-                        Text(music.track?.artistLine ?? "").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    } else {
+                        MusicMiniPlayerLyric()
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -94,7 +93,24 @@ struct MusicMiniPlayer: View {
     }
 }
 
-/// Only this leaf reads the 4 Hz music clock. The artwork, controls, dock and
+/// A separate leaf observes lyrics so the 4 Hz clock does not rebuild artwork or controls.
+private struct MusicMiniPlayerLyric: View {
+    @Environment(Store.self) private var store
+
+    var body: some View {
+        WithPerceptionTracking {
+            let music = store.music
+            let line = music.currentLyric.flatMap { index in
+                music.lyrics?.lines.indices.contains(index) == true ? music.lyrics?.lines[index].text : nil
+            }
+            Text(line.map { $0.isEmpty ? "♪" : $0 } ?? music.track?.artistLine ?? "")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                .accessibilityIdentifier("music.miniPlayer.lyric")
+        }
+    }
+}
+
+/// This leaf reads the 4 Hz progress clock. The artwork, controls, dock and
 /// retained browsing lists do not rebuild for each progress sample.
 private struct MusicMiniPlayerProgress: View {
     @Environment(Store.self) private var store
@@ -107,18 +123,17 @@ private struct MusicMiniPlayerProgress: View {
                 let music = store.music
                 let fraction = MusicMiniPlayerLayout.progress(position: music.seekingTo ?? music.position, duration: music.duration)
                 let dark = scheme == .dark
-                Rectangle()
-                    .fill(LinearGradient(colors: dark
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(LinearGradient(colors: dark
                         ? [Color.cyan.opacity(0.13), Color.white.opacity(0.16)]
                         : [Color.blue.opacity(0.10), Color.cyan.opacity(0.20)],
                         startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .overlay(alignment: .trailing) {
-                        if fraction > 0 && fraction < 1 {
-                            Rectangle().fill(Color.white.opacity(dark ? 0.24 : 0.48)).frame(width: 1)
-                        }
+                        .mask { Rectangle().scaleEffect(x: fraction, anchor: .leading) }
+                    Rectangle().fill(Color.white.opacity(dark ? 0.24 : 0.48))
+                        .frame(width: 1)
+                        .offset(x: max(0, geometry.size.width * fraction - 1))
+                        .opacity(fraction > 0 && fraction < 1 ? 1 : 0)
                     }
-                    .frame(width: geometry.size.width * fraction)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                     // Seeks and item replacement create a new clock identity, so
                     // they reset immediately instead of sweeping across the song.
                     .animation(reduceMotion || !music.isPlaying ? nil : .linear(duration: 0.22), value: fraction)

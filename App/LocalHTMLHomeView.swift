@@ -83,7 +83,7 @@ private struct LocalHTMLHomeWebView: UIViewRepresentable {
             }
             configuration.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
-        catch { DispatchQueue.main.async { failure = error.localizedDescription } }
+        catch { context.coordinator.reportSetupFailure(error.localizedDescription) }
         configuration.userContentController.add(context.coordinator, name: "localHomeNavigation")
         configuration.userContentController.addUserScript(WKUserScript(source: Self.navigationScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let web = WKWebView(frame: .zero, configuration: configuration)
@@ -97,10 +97,10 @@ private struct LocalHTMLHomeWebView: UIViewRepresentable {
         // read grant to that file; scrolling never reloads the document.
         if source.isFile {
             do { try bridge.loadLocalDocument(in: web) }
-            catch { DispatchQueue.main.async { failure = error.localizedDescription } }
+            catch { context.coordinator.reportSetupFailure(error.localizedDescription) }
         }
         else if let address = source.address, let url = URL(string: address) { web.load(URLRequest(url: url)) }
-        else { DispatchQueue.main.async { failure = "首页文件不可用，请重新导入或返回默认首页。" } }
+        else { context.coordinator.reportSetupFailure("首页文件不可用，请重新导入或返回默认首页。") }
         return web
     }
     func updateUIView(_ web: WKWebView, context: Context) {
@@ -114,10 +114,9 @@ private struct LocalHTMLHomeWebView: UIViewRepresentable {
         }
     }
     static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) {
+        coordinator.close()
         web.stopLoading(); web.navigationDelegate = nil; web.uiDelegate = nil
         web.configuration.userContentController.removeScriptMessageHandler(forName: "localHomeNavigation")
-        coordinator.bridge?.close(); coordinator.bridge = nil
-        coordinator.observation = nil
         web.loadHTMLString("", baseURL: nil)
     }
     private static let navigationScript = #"""
@@ -163,7 +162,24 @@ private struct LocalHTMLHomeWebView: UIViewRepresentable {
         private weak var previousItem: WKBackForwardListItem?
         private var navigating = true
         private var activeNavigation: WKNavigation?
+        private var closed = false
         init(failure: Binding<String>, atRoot: Binding<Bool>) { self.failure = failure; self.atRoot = atRoot }
+        func reportSetupFailure(_ message: String) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.closed else { return }
+                self.failure.wrappedValue = message
+            }
+        }
+        func close() {
+            // The containing SwiftUI view keeps these bindings when its source changes.
+            // Revoke ownership before stopLoading can emit another delegate callback.
+            closed = true
+            active = false
+            observation = nil
+            web = nil
+            activeNavigation = nil
+            bridge?.close(); bridge = nil
+        }
         func observe(_ web: WKWebView) {
             self.web = web
             observation = web.observe(\.url, options: [.new]) { [weak self] _, _ in
@@ -197,12 +213,14 @@ private struct LocalHTMLHomeWebView: UIViewRepresentable {
             updateRoot()
         }
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            guard !closed else { return }
             bridge?.documentWillNavigate()
             activeNavigation = navigation
             navigating = true
             atRoot.wrappedValue = false
         }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard !closed else { return }
             guard activeNavigation == nil || activeNavigation === navigation else { return }
             let finishedDocument = navigating
             activeNavigation = nil
@@ -253,6 +271,7 @@ private struct LocalHTMLHomeWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { show(error, navigation: navigation) }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { show(error, navigation: navigation) }
         private func show(_ error: Error, navigation: WKNavigation?) {
+            guard !closed else { return }
             guard activeNavigation == nil || activeNavigation === navigation else { return }
             navigating = false; activeNavigation = nil
             if (error as NSError).code == NSURLErrorCancelled { updateRoot(); return }
@@ -320,6 +339,9 @@ struct LocalHTMLHomeSettingsSection: View {
             }
         } cancelled: { message = "已取消文件选择" }
         .onReceive(NotificationCenter.default.publisher(for: LocalHTMLHomeStore.changed)) { _ in store = .load() }
+        .onReceive(NotificationCenter.default.publisher(for: LocalBackupReload.changed)) { note in
+            if LocalBackupReload.includes(note, [.html]) { reorderSession.cancel(); store = .load(); message = "" }
+        }
         .onDisappear { reorderSession.cancel() }
     }
     @ViewBuilder private var addressRow: some View {
@@ -366,7 +388,10 @@ struct LocalHTMLHomeSettingsSection: View {
     private func importAddress() {
         guard !readingFile, !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         mutate { try $0.addRemote(name: name, address: address) }
-        if message == "已保存" { name = ""; address = "" }
+        if message == "已保存" {
+            dismissAppKeyboard()
+            name = ""; address = ""
+        }
     }
     private func mutate(_ mutation: (inout LocalHTMLHomeStore) throws -> Void) {
         do { var next = store; try mutation(&next); try next.save(); store = next; message = "已保存" }

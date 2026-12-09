@@ -58,6 +58,8 @@ struct MobilePlayerView: View {
     /// Devices with Yingxia open, for the Play On button; and the one the video was sent to.
     @State private var tvBrowser = PlayOnBrowser()
     @State private var playingOn: String?
+    @State private var playingOnDLNA: String?
+    @State private var returningFromTV = false
     /// Touching and holding the picture plays faster while the finger is down, or after sliding down kept it.
     @State private var boost: SpeedBoost?
     @State private var holding = false
@@ -77,6 +79,7 @@ struct MobilePlayerView: View {
     @State private var settleTask: Task<Void, Never>?
     /// Sliding sideways across the picture: where the slide began.
     @State private var swipeStart: Double?
+    @State private var pictureSeek: PictureSeekSession?
     @State private var shortDramaSwitch = ShortDramaEpisodeSwitch()
     @State private var shortDramaOwner = UUID()
     @State private var episodeSwipe: (context: ShortDramaEpisodeSwitch.Context, moved: CGSize, size: CGSize)?
@@ -133,7 +136,8 @@ struct MobilePlayerView: View {
         WithPerceptionTracking {
             ZStack {
                 KSPlayerSurface(engine: session.engine, aspect: videoAspect,
-                                revision: session.engine.renderingRevision).playerBleed(!inline)
+                                revision: session.engine.renderingRevision,
+                                sourceSize: session.engine.presentationSize).playerBleed(!inline)
                     .allowsHitTesting(false)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("视频画面")
@@ -149,16 +153,15 @@ struct MobilePlayerView: View {
                 if showsDanmaku {
                     playbackDanmaku
                 }
-                let external = session.externalSubtitles.document != nil
-                let primary = PlayerSubtitlePresentation(lines: session.subtitles.lines,
-                    styledParts: external ? session.subtitles.styledParts : session.engine.subtitleStyledParts,
-                    sourceTime: external ? session.subtitles.styledSourceTime : session.engine.subtitleSourceTime,
-                    bitmaps: session.engine.subtitleBitmaps)
+                let primary = PlayerSubtitlePresentation(lines: session.engine.subtitleLines,
+                    styledParts: session.engine.subtitleStyledParts, sourceTime: session.engine.subtitleSourceTime,
+                    bitmaps: session.engine.subtitleBitmaps, rendersASS: session.engine.subtitleASSRendered)
                 let usesAI = !session.aiSubtitles.lines.isEmpty
                 let secondary = PlayerSubtitlePresentation(lines: usesAI ? session.aiSubtitles.lines : session.engine.secondarySubtitleLines,
                     styledParts: usesAI ? [] : session.engine.secondarySubtitleStyledParts,
                     sourceTime: session.engine.secondarySubtitleSourceTime,
-                    bitmaps: usesAI ? [] : session.engine.secondarySubtitleBitmaps)
+                    bitmaps: usesAI ? [] : session.engine.secondarySubtitleBitmaps,
+                    rendersASS: !usesAI && session.engine.secondarySubtitleASSRendered)
                 PlayerCombinedSubtitleOverlay(primary: primary, secondary: secondary,
                     pictureSize: session.engine.presentationSize, fills: fillsScreen, videoAspect: videoAspect).playerBleed(!inline)
                 // The artwork dissolves into the first frame.
@@ -226,9 +229,13 @@ struct MobilePlayerView: View {
                 levelLabel
                 episodeHintLabel
                 if let playingOn {
-                    PlayOnPlaceholder(receiver: playingOn) {
-                        self.playingOn = nil
-                        if session.paused { session.togglePlayback() }
+                    if let playingOnDLNA, CastController.shared.device?.id == playingOnDLNA {
+                        CastPanel { playHereFromTV() }.disabled(returningFromTV)
+                    } else {
+                        PlayOnPlaceholder(receiver: playingOn) {
+                            self.playingOn = nil; self.playingOnDLNA = nil
+                            if session.paused { session.togglePlayback() }
+                        }
                     }
                 }
             }
@@ -244,8 +251,11 @@ struct MobilePlayerView: View {
                         .padding(inline ? 8 : 16)
                         .padding(.top, chromeVisible && !inline ? topRowHeight + 12 : 0)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        // Clear only layout motion; the outer opacity keeps its
+                        // feedback when Reduce Motion is enabled.
+                        .transaction { if reduceMotion { $0.animation = nil } }
                         .opacity(chromeVisible && inline ? 0 : 1)
-                        .animation(.appSmooth(duration: 0.25), value: chromeVisible)
+                        .animation(reduceMotion ? .appFade(duration: 0.25) : .appSmooth(duration: 0.25), value: chromeVisible)
                         .allowsHitTesting(false)
                 }
         }
@@ -278,6 +288,9 @@ struct MobilePlayerView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, noticeBottomInset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                // Chrome can fade in an ancestor transaction. Its clearance
+                // must reposition immediately under Reduce Motion.
+                .transaction { if reduceMotion { $0.animation = nil } }
                 .opacity(pip.active || playingOn != nil ? 0 : 1)
                 .allowsHitTesting(false)
                 .task(id: nextExpiry) {
@@ -317,15 +330,25 @@ struct MobilePlayerView: View {
                 nowPlaying.start(session)
                 nowPlaying.update(title: channel.name, session: session)
                 tvBrowser.start()
+                CastController.shared.refresh()
             }
             .onDisappear {
                 endBoost()
-                clock.detach(); nowPlaying.stop(); tvBrowser.stop()
+                swipeStart = nil; pictureSeek = nil; clock.cancelScrub()
+                clock.detach(); nowPlaying.stop(); tvBrowser.stop(); CastController.shared.detach()
                 if let brightnessBefore { screen?.brightness = brightnessBefore }
                 cancelShortDramaSwitch()
             }
             // Played here again (the Lock Screen, say): the other device no longer has it to itself.
-            .appOnChange(of: session.paused) { _, paused in if !paused { playingOn = nil } }
+            .appOnChange(of: session.paused) { _, paused in
+                guard !paused else { return }
+                playingOn = nil; playingOnDLNA = nil
+                if CastController.shared.device != nil { Task { await CastController.shared.stop() } }
+            }
+            .appOnChange(of: session.engine.mediaID) { _, _ in
+                playingOn = nil; playingOnDLNA = nil
+                if CastController.shared.device != nil { Task { await CastController.shared.stop() } }
+            }
             .appOnChange(of: session.engine.speed) { _, value in if session.boost == nil { speed = value } }
             .appOnChange(of: nowPlayingState, initial: true) { nowPlaying.update(title: channel.name, session: session) }
             .appOnChange(of: nowPlayingArtwork, initial: true) { _, artwork in nowPlaying.show(artwork, session: session) }
@@ -337,7 +360,9 @@ struct MobilePlayerView: View {
             playbackLifecycle
             // Pausing ends the faster speed in the session; another episode or quality plays at the chosen one.
             .appOnChange(of: session.boost == nil) { _, ended in if ended { boost = nil; holding = false } }
-            .appOnChange(of: session.engine.mediaID) { endBoost(); clock.replaceMedia() }
+            .appOnChange(of: session.engine.mediaID) {
+                endBoost(); swipeStart = nil; pictureSeek = nil; clock.replaceMedia()
+            }
             .appOnChange(of: scenePhase) { _, phase in if phase != .active { endBoost() } }
             .appOnChange(of: shortDramaContext, initial: true) { _, context in
                 shortDramaSwitch.synchronize(context)
@@ -374,7 +399,7 @@ struct MobilePlayerView: View {
                 settleTask?.cancel(); settling = false
                 if panel != nil {
                     cancelShortDramaSwitch()
-                    swipeStart = nil; clock.cancelScrub()
+                    swipeStart = nil; pictureSeek = nil; clock.cancelScrub()
                     levelTask?.cancel(); leveling = false; level = nil; mountsVolume = false
                     if holding { endBoost() }
                 }
@@ -531,9 +556,6 @@ struct MobilePlayerView: View {
 
     private func tapped(_ x: CGFloat, _ width: CGFloat) {
         guard pictureInputEnabled else { return }
-        #if DEBUG
-        Diagnostics.shared.record(.debug, "player.chrome", "event=picture-tap x=\(x) width=\(width) visible=\(chromeVisible) settling=\(settling) locked=\(locked)")
-        #endif
         // Locked, a tap shows (or hides) the lock button and nothing else: no controls, no skip, no pause.
         if locked {
             if showsLock { withAnimation(.easeOut(duration: 0.2)) { showsLock = false } } else { flashLock() }
@@ -588,15 +610,13 @@ struct MobilePlayerView: View {
     private var screen: UIScreen? { UIApplication.shared.appWindowScene?.screen }
 
     private func swiped(_ phase: PictureGestures.Swipe) {
-        #if DEBUG
-        Diagnostics.shared.record(.debug, "player.picture-gesture", "phase=\(String(describing: phase)) visible=\(chromeVisible) settling=\(settling)")
-        #endif
         if locked, case .began = phase { return }
         switch phase {
         case .began(.seek):
             guard pictureInputEnabled, showsTransport, seekable, clock.duration > 0, playingOn == nil, !pip.active else { return }
             let start = clock.currentPosition
             swipeStart = start
+            pictureSeek = PictureSeekSession(position: start)
             clock.scrub(to: start)
             hideChrome()
         case .began(.episode):
@@ -614,10 +634,12 @@ struct MobilePlayerView: View {
             level = (volume, start, start)
             leveling = true
             hideChrome()
-        case .moved(let moved, let size):
+        case .moved(let moved, let size, let velocity):
             guard pictureInputEnabled else { return }
-            if let swipeStart {
-                clock.scrub(to: PictureSeek.target(from: swipeStart, moved: moved.width, width: size.width, duration: clock.duration))
+            if swipeStart != nil, var seek = pictureSeek {
+                clock.scrub(to: seek.update(translation: moved.width, velocity: velocity,
+                                           width: size.width, duration: clock.duration))
+                pictureSeek = seek
             } else if let swipe = episodeSwipe {
                 episodeSwipe = (swipe.context, moved, size)
             } else if leveling, var level {
@@ -634,7 +656,7 @@ struct MobilePlayerView: View {
                 }
             }
             if swipeStart != nil {
-                swipeStart = nil
+                swipeStart = nil; pictureSeek = nil
                 clock.endScrub()
                 nowPlaying.update(title: channel.name, session: session)
             }
@@ -648,7 +670,7 @@ struct MobilePlayerView: View {
             }
         case .cancelled:
             episodeSwipe = nil
-            swipeStart = nil; clock.cancelScrub()
+            swipeStart = nil; pictureSeek = nil; clock.cancelScrub()
             levelTask?.cancel(); leveling = false; level = nil; mountsVolume = false
         }
     }
@@ -721,6 +743,8 @@ struct MobilePlayerView: View {
                     .font(.title3.weight(.semibold).monospacedDigit())
                 Text((moved < 0 ? "\u{2212}" : "+") + SeekBar<EmptyView>.format(abs(moved)))
                     .font(.subheadline.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
+                Text("慢拖精调 · 快划大幅跳转")
+                    .font(.caption).foregroundStyle(.white.opacity(0.65))
             }
             .foregroundStyle(.white)
             .padding(16)
@@ -893,6 +917,7 @@ struct MobilePlayerView: View {
             }
             .padding(inline ? 8 : 16)
         }
+        .coordinateSpace(name: "playerSeekPreview")
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
     }
@@ -973,6 +998,12 @@ struct MobilePlayerView: View {
             PlayerTitleLogo(channel: channel, compact: verticalSizeClass != .compact && horizontalSizeClass == .compact)
             PlayerMediaBadges(session: session, channel: channel)
                 .frame(maxWidth: min(520, playerSize.width * 0.8), alignment: .leading)
+            if session.presents(channel), let fallback = session.engine.playbackInfo.dolbyVisionPlaybackFallback {
+                Text(fallback)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .accessibilityIdentifier("player.dolbyVisionFallback")
+            }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 2)
     }
 
@@ -1246,8 +1277,23 @@ struct MobilePlayerView: View {
     }
 
     private var castingPanel: some View {
-        CompactPlayerCastingPanel(channel: channel, session: session, browser: tvBrowser) { receiver in
-            session.engine.pause(); playingOn = receiver; localPanel = nil; poke()
+        CompactPlayerCastingPanel(channel: channel, session: session, browser: tvBrowser) { receiver, deviceID in
+            session.engine.pause(); playingOn = receiver; playingOnDLNA = deviceID; localPanel = nil; poke()
+        }
+    }
+
+    private func playHereFromTV() {
+        guard !returningFromTV else { return }
+        returningFromTV = true
+        let media = session.engine.mediaID
+        Task {
+            defer { returningFromTV = false }
+            let reached = await CastController.shared.stop()
+            guard session.engine.mediaID == media else { return }
+            playingOn = nil; playingOnDLNA = nil
+            if let reached, reached > 0, !session.isLive {
+                session.engine.seek(to: reached) { _ in if session.paused { session.togglePlayback() } }
+            } else if session.paused { session.togglePlayback() }
         }
     }
 
@@ -1268,6 +1314,7 @@ struct MobilePlayerView: View {
     private var qualityPanel: some View {
         WithPerceptionTracking {
             VStack(alignment: .leading, spacing: 12) {
+                Text("片源画质").font(.subheadline.weight(.semibold))
                 if session.qualities.isEmpty { Text("当前媒体没有可选画质。").font(.caption).foregroundStyle(.secondary) }
                 else {
                     selectionRow("自动选择", selected: session.quality == nil) { session.choose(quality: nil) }
@@ -1276,6 +1323,8 @@ struct MobilePlayerView: View {
                     }
                 }
                 decoderChoices
+                Divider()
+                PlayerVideoEnhancementControls(engine: session.engine, upscale: $upscalesVideo, smooth: $smoothsVideo)
             }
         }
     }
@@ -1557,16 +1606,13 @@ struct MobilePlayerView: View {
             let options = session.engine.tracks.filter { $0.kind == kind }
             let selection = kind == .video ? session.engine.videoSelection : kind == .audio ? session.engine.audioSelection : session.engine.subtitleSelection
             VStack(spacing: 2) {
-                if kind != .subtitle {
-                    selectionRow("自动选择", selected: selection == nil) { selectTrack(kind, id: nil) }
-                }
                 selectionRow(kind == .video ? "关闭视轨" : kind == .audio ? "关闭音轨" : "关闭字幕", selected: (selection == "no" || kind == .subtitle && selection == nil && !options.contains(where: \.selected)) && (kind != .subtitle || session.externalSubtitles.selected == nil)) {
                     if kind == .subtitle { session.externalSubtitles.select(nil) }
                     selectTrack(kind, id: "no")
                 }
                 ForEach(options) { option in
                     WithPerceptionTracking {
-                        selectionRow(trackLabel(option), selected: (selection == option.id || kind == .subtitle && selection == nil && option.selected) && (kind != .subtitle || session.externalSubtitles.selected == nil)) {
+                        selectionRow(trackLabel(option), selected: option.selected && (kind != .subtitle || session.externalSubtitles.selected == nil)) {
                             selectTrack(kind, id: option.id)
                             if kind == .subtitle { session.externalSubtitles.nativeChosen() }
                         }
@@ -1774,10 +1820,9 @@ private struct SeekBar<Accessory: View>: View {
             // scrubbing speed's label and the finger is there to scrub.
             .overlay(alignment: .topTrailing) {
                 WithPerceptionTracking {
-                    if drag == nil { accessory().frame(height: Self.timeRow).transition(.opacity) }
+                    if drag == nil { accessory().frame(height: Self.timeRow) }
                 }
             }
-            .animation(.easeOut(duration: 0.15), value: drag == nil)
             .appOnChange(of: fineness) { UISelectionFeedbackGenerator().selectionChanged() }
         }
     }
@@ -1812,20 +1857,20 @@ private struct SeekBar<Accessory: View>: View {
                 .overlay(alignment: .topLeading) {
                     WithPerceptionTracking {
                         if held, let preview = clock.preview {
-                            let size = PlaybackThumbnailLayout.size(imageWidth: preview.width,
-                                imageHeight: preview.height, availableWidth: trackWidth)
-                            Image(decorative: preview, scale: 1).resizable().aspectRatio(contentMode: .fit)
-                                .frame(width: size.width, height: size.height).fixedSize()
-                                .background(.black)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.8), lineWidth: 1))
-                                .shadow(color: .black.opacity(0.4), radius: 6)
-                                .alignmentGuide(.top) { $0[.bottom] + 8 }
-                                .offset(x: PlaybackThumbnailLayout.origin(trackWidth: trackWidth,
-                                    imageWidth: size.width, progress: duration > 0 ? value / duration : 0))
-                                .transition(.opacity)
-                                .allowsHitTesting(false)
-                                .accessibilityLabel("进度预览").accessibilityIdentifier("player.thumbnail")
+                            let rect = PlaybackThumbnailLayout.previewRect(imageWidth: preview.width, imageHeight: preview.height,
+                                trackWidth: trackWidth, spaceAboveTrack: viewport.frame(in: .named("playerSeekPreview")).minY,
+                                progress: duration > 0 ? value / duration : 0)
+                            if !rect.isEmpty {
+                                Image(decorative: preview, scale: 1).resizable().aspectRatio(contentMode: .fit)
+                                    .frame(width: rect.width, height: rect.height)
+                                    .background(.black)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.8), lineWidth: 1))
+                                    .shadow(color: .black.opacity(0.4), radius: 6)
+                                    .position(x: rect.midX, y: rect.midY)
+                                    .allowsHitTesting(false)
+                                    .accessibilityLabel("进度预览").accessibilityIdentifier("player.thumbnail")
+                            }
                         }
                     }
                 }
@@ -1839,12 +1884,16 @@ private struct SeekBar<Accessory: View>: View {
                                    tapped: { tapped($0, duration: duration) })
                     .accessibilityHidden(true)
             }
-            .animation(.appSpring(duration: 0.3, bounce: 0.3), value: held)
             Text(Self.format(duration)).frame(minWidth: 40, alignment: .trailing).accessibilityHidden(true)
         }
         .font(.system(size: 11, weight: .medium).monospacedDigit())
-        .animation(.easeOut(duration: 0.12), value: held && clock.preview != nil)
-        .accessibilityElement(children: .contain)
+        // Drag recognition and preview arrival can share a transaction with a
+        // new scrub position. Keep the position direct instead of animating it
+        // through the track's held-state styling or the whole time row.
+        .transaction { $0.animation = nil }
+        // The children are painted time labels and a hidden native gesture
+        // surface. Expose this row itself as the one adjustable seek control.
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(L10n.text("Playback Position"))
         .accessibilityValue(Self.format(value))
         .accessibilityIdentifier("player.seek")
@@ -1856,9 +1905,6 @@ private struct SeekBar<Accessory: View>: View {
 
     private func changed(_ gesture: PlayerSeekGestures.Value, value: Double, duration: Double) {
         guard duration > 0, width > 0 else { return }
-        #if DEBUG
-        Diagnostics.shared.record(.debug, "player.gesture", "stage=changed startX=\(gesture.startLocation.x) x=\(gesture.location.x) y=\(gesture.location.y) width=\(width) fineness=\(fineness) value=\(value)")
-        #endif
         if drag == nil {
             // UIKit refuses a vertical start before it consumes scroll touches;
             // also protect this callback from a stale or misclassified sequence.
@@ -2017,7 +2063,7 @@ private struct PictureGestures: UIViewRepresentable {
     enum Hold { case began, moved(CGSize), ended, cancelled }
     /// Sideways seeks; short dramas page vertically, other videos retain brightness and volume.
     enum Slide { case seek, brightness, volume, episode }
-    enum Swipe { case began(Slide), moved(CGSize, in: CGSize), ended, cancelled }
+    enum Swipe { case began(Slide), moved(CGSize, in: CGSize, velocity: CGFloat), ended, cancelled }
     var enabled = true
     /// Where the tap landed across the picture, and the picture's width.
     let tap: (CGFloat, CGFloat) -> Void
@@ -2109,10 +2155,12 @@ private struct PictureGestures: UIViewRepresentable {
             case .began:
                 guard parent?.enabled == true else { return }
                 panning = true; parent?.swipe(.began(slide))
+                let moved = pan.translation(in: view)
+                parent?.swipe(.moved(CGSize(width: moved.x, height: moved.y), in: view.bounds.size, velocity: pan.velocity(in: view).x))
             case .changed:
                 guard panning, parent?.enabled == true else { return }
                 let moved = pan.translation(in: view)
-                parent?.swipe(.moved(CGSize(width: moved.x, height: moved.y), in: view.bounds.size))
+                parent?.swipe(.moved(CGSize(width: moved.x, height: moved.y), in: view.bounds.size, velocity: pan.velocity(in: view).x))
             case .ended, .cancelled, .failed:
                 guard panning else { return }
                 panning = false
@@ -2120,7 +2168,7 @@ private struct PictureGestures: UIViewRepresentable {
                     // UIKit can coalesce the final movement into touch-up. Use that location,
                     // including an out-and-back swipe, before deciding whether to change episode.
                     let moved = pan.translation(in: view)
-                    parent?.swipe(.moved(CGSize(width: moved.x, height: moved.y), in: view.bounds.size))
+                    parent?.swipe(.moved(CGSize(width: moved.x, height: moved.y), in: view.bounds.size, velocity: pan.velocity(in: view).x))
                     parent?.swipe(.ended)
                 } else { parent?.swipe(.cancelled) }
             default: break
@@ -2160,14 +2208,16 @@ private struct KSPlayerSurface: UIViewRepresentable {
     // iOS 16 Perception tracks the surrounding body, not updateUIView. A value
     // input makes asynchronous core/view replacement invalidate this host too.
     let revision: UUID
+    var sourceSize: CGSize = .zero
     final class Host: UIView {
         weak var engine: KSPlaybackEngine?
         var aspect = PlayerVideoAspect()
+        private var sourceSize = CGSize.zero
         private weak var picture: UIView?
         private var claimsPicture = false
-        func update(engine: KSPlaybackEngine, aspect: PlayerVideoAspect) {
+        func update(engine: KSPlaybackEngine, aspect: PlayerVideoAspect, sourceSize: CGSize = .zero) {
             if self.engine !== engine { claimsPicture = false }
-            self.engine = engine; self.aspect = aspect
+            self.engine = engine; self.aspect = aspect; self.sourceSize = sourceSize
             let current = engine.renderView
             if picture !== current {
                 if picture?.superview === self { picture?.removeFromSuperview() }
@@ -2189,11 +2239,25 @@ private struct KSPlayerSurface: UIViewRepresentable {
             if picture.superview !== self {
                 guard !claimsPicture || picture.superview == nil else { return }
                 picture.removeFromSuperview(); addSubview(picture)
+                picture.clipsToBounds = true
+                picture.backgroundColor = .black
             }
             let newlyMounted = !claimsPicture
             claimsPicture = true
-            if picture.contentMode != aspect.contentMode { engine.setContentMode(aspect.contentMode) }
-            let frame = aspect.frame(in: bounds.size)
+            let explicitAperture = sourceSize.width.isFinite && sourceSize.height.isFinite
+                && sourceSize.width > 0 && sourceSize.height > 0 && picture.transform.isIdentity
+            let mode: UIView.ContentMode = explicitAperture ? .scaleToFill : aspect.contentMode
+            if picture.contentMode != mode { engine.setContentMode(mode) }
+            // Fit once, in physical screen pixels. Leaving aspect-fit to the
+            // nested display layer can recreate a fractional bright edge even
+            // when its outer UIView is aligned. Keep native fitting until the
+            // decoded size is known, and during a native rotation transform.
+            let proposed = explicitAperture
+                ? aspect.pictureFrame(in: bounds.size, source: sourceSize)
+                : aspect.frame(in: bounds.size)
+            let frame = explicitAperture
+                ? PlayerSurfaceLayout.pixelAligned(proposed, scale: window?.screen.scale ?? 1)
+                : proposed
             PlayerSurfaceLayout.apply(frame: frame, to: picture)
             engine.attachPictureInPicture(to: self)
             if newlyMounted { PictureInPicture.shared.surfaceMounted(engine: engine) }
@@ -2211,7 +2275,7 @@ private struct KSPlayerSurface: UIViewRepresentable {
             super.didMoveToWindow()
             if window == nil {
                 unmountPicture()
-            } else if let engine { update(engine: engine, aspect: aspect) }
+            } else if let engine { update(engine: engine, aspect: aspect, sourceSize: sourceSize) }
         }
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -2225,10 +2289,10 @@ private struct KSPlayerSurface: UIViewRepresentable {
         // The sibling PictureGestures view owns interaction; native render
         // views (including replacement KS cores) must never take a control tap.
         view.isUserInteractionEnabled = false
-        view.update(engine: engine, aspect: aspect); return view
+        view.update(engine: engine, aspect: aspect, sourceSize: sourceSize); return view
     }
     func updateUIView(_ view: Host, context: Context) {
-        view.update(engine: engine, aspect: aspect)
+        view.update(engine: engine, aspect: aspect, sourceSize: sourceSize)
     }
     static func dismantleUIView(_ view: Host, coordinator: ()) {
         view.dismantle()
@@ -2465,7 +2529,11 @@ private struct KSPlayerSurface: UIViewRepresentable {
     }
     var presentationSize: CGSize { engine?.presentationSize ?? .zero }
     var currentPosition: Double { engine?.position ?? 0 }
-    private(set) var preview: CGImage?
+    private var displayedPreview: CGImage?
+    var preview: CGImage? {
+        guard let image = displayedPreview, engine?.isCurrentThumbnail(image) == true else { return nil }
+        return image
+    }
     @PerceptionIgnored private var previewTask: Task<Void, Never>?
     @PerceptionIgnored private var previewScope = UUID()
     func attach(_ engine: KSPlaybackEngine, cacheCoverage: @escaping () -> [ClosedRange<Double>] = { [] }) {
@@ -2492,9 +2560,10 @@ private struct KSPlayerSurface: UIViewRepresentable {
         cancelPreview()
     }
     private func cancelPreview() {
-        previewScope = UUID(); previewTask?.cancel(); previewTask = nil; preview = nil
+        previewScope = UUID(); previewTask?.cancel(); previewTask = nil; displayedPreview = nil
     }
     private func makePreview(at target: Double) {
+        displayedPreview = nil
         previewTask?.cancel()
         previewScope = UUID()
         guard let engine else { previewTask = nil; return }
@@ -2507,7 +2576,7 @@ private struct KSPlayerSurface: UIViewRepresentable {
             let image = await engine.thumbnail(at: target)
             guard !Task.isCancelled, self.previewScope == scope, engine.mediaID == media,
                   self.scrubbing == target else { return }
-            self.preview = image
+            self.displayedPreview = image
             self.previewTask = nil
         }
     }

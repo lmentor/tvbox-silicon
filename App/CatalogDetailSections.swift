@@ -257,9 +257,9 @@ private struct CatalogDetailStill: Identifiable { let url: URL; var id: URL { ur
 struct CatalogSourceDetailSections: View {
     let video: Video
     let sourceName: String
-    private var metadata: LocalCatalogSourceMetadata { LocalCatalogSourceMetadata(video) }
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        let metadata = LocalCatalogSourceMetadata(video)
+        return VStack(alignment: .leading, spacing: 24) {
             if metadata.actor != nil || metadata.director != nil {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("主演与导演").font(.system(size: 19, weight: .semibold))

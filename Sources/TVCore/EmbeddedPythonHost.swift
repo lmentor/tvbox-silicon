@@ -11,6 +11,12 @@ private func pythonRequest(_ resources: UnsafePointer<CChar>, _ request: UnsafeP
 /// keeps its real worker slot until it returns; searches wait for that fence before replacing a source.
 public actor EmbeddedPythonHost {
     public static let shared = EmbeddedPythonHost()
+    private var backupSuspended = false
+    private var backupGeneration = 0
+    private var hasStarted = false
+    private var backupCommandTask: Task<String, Error>?
+    private var backupCommandResult: Result<String, Error>?
+    private var backupCommandName: String?
     /// Only builds that embedded `Scripts/build-apple-python.sh`'s output have Python.
     public static let available: Bool = {
         guard let frameworks = Bundle.main.privateFrameworksURL,
@@ -37,11 +43,14 @@ public actor EmbeddedPythonHost {
     }
 
     public func request(site: Site, scriptURL: URL, params: [String: String], http: HTTPClient, origin: URL) async throws -> [String: JSONValue] {
+        let generation = backupGeneration
+        try checkBackupGeneration(generation)
         guard Self.available, let resources = Bundle.main.resourcePath else {
             throw TVError.unsupported(L10n.text("This source requires a Python runtime, which is not available on this platform."))
         }
         let data = try await PluginDownloads.shared.data(at: scriptURL, http: http)
         try Task.checkCancellation()
+        try checkBackupGeneration(generation)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         let identity = Data((scriptURL.absoluteString + "\n" + site.key + "\n" + site.api + "\n" + origin.absoluteString).utf8) + (try encoder.encode(site.raw))
         let profileKey = LocalSourceLibrary.profileIdentity(at: scriptURL) ?? PluginChecksum.sha256(identity)
@@ -53,6 +62,8 @@ public actor EmbeddedPythonHost {
         let root = Self.storageRoot
         let script = local ?? root.appendingPathComponent("Scripts/" + digest + ".py")
         let job = root.appendingPathComponent("Sessions/" + session, isDirectory: true)
+        let localIdentity = Data(("python-local\n" + origin.absoluteString + "\n" + site.sourceKey).utf8)
+        let localStore = root.appendingPathComponent("Profiles/" + PluginChecksum.sha256(localIdentity) + "/local.json")
         try FileManager.default.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: script.path) { try data.write(to: script, options: .atomic) }
@@ -62,8 +73,10 @@ public actor EmbeddedPythonHost {
         if site.api.hasPrefix("py_") { ext = "" }
         let input: [String: JSONValue] = [
             "session": .string(session), "script": .string(script.path), "cache": .string(job.path),
+            "backupGeneration": .number(Double(generation)),
             "sourceDirectory": .string(local != nil ? LocalSourceLibrary.storageRoot.appendingPathComponent(scriptURL.pathComponents.filter { $0 != "/" }[0] + "/versions/" + digest).path : ""),
             "profile": .string(root.appendingPathComponent("Profiles/" + profileKey).path),
+            "localStore": .string(localStore.path),
             "api": .string(scriptURL.absoluteString), "key": .string(site.sourceKey), "ext": .string(ext),
             "timeoutSeconds": .number(params["wd"] != nil ? 25 : 140),
             "params": .object(params.mapValues(JSONValue.string)),
@@ -87,10 +100,12 @@ public actor EmbeddedPythonHost {
 
     /// Parse syntax and discover entries before replacing a good imported version; no script code executes.
     public func validate(files: [String: String]) async throws -> [String] {
+        try checkBackupGeneration(backupGeneration)
         guard Self.available, let resources = Bundle.main.resourcePath else {
             throw TVError.unsupported("Python 运行组件不可用，无法验证脚本")
         }
-        let input = ["validatePython": files]
+        let input: [String: JSONValue] = ["validatePython": .object(files.mapValues(JSONValue.string)),
+                                         "backupGeneration": .number(Double(backupGeneration))]
         let json = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
         let response = try await run(resources: resources, json: json, search: false)
         let value = try JSONDecoder().decode([String: JSONValue].self, from: Data(response.utf8))
@@ -105,7 +120,7 @@ public actor EmbeddedPythonHost {
     /// Only exact loopback Python proxy URLs reach the host, and this never creates a source session.
     @discardableResult
     public func setPlaybackPinned(url: URL, pinned: Bool) async -> Bool {
-        guard Self.available, let resources = Bundle.main.resourcePath,
+        guard !backupSuspended, Self.available, let resources = Bundle.main.resourcePath,
               url.scheme?.lowercased() == "http", ["127.0.0.1", "localhost", "::1", "[::1]"].contains(url.host?.lowercased() ?? ""),
               url.user == nil, url.password == nil, url.port != nil, url.path == "/py-proxy" else { return false }
         do {
@@ -121,7 +136,61 @@ public actor EmbeddedPythonHost {
     }
 
     private func run(resources: String, json: String, search: Bool) async throws -> String {
+        guard !backupSuspended else { throw CancellationError() }
+        hasStarted = true
         return try await worker.request(resources: resources, json: json, search: search, waitForExecutionOnCancel: true)
+    }
+
+    /// CPython cannot safely kill a source in native code. The host cancels and
+    /// drains real scopes/proxies and refuses replacement while any owner lives.
+    public func prepareForBackupRestore() async throws {
+        if !backupSuspended { backupGeneration += 1 }
+        backupSuspended = true
+        guard hasStarted else { return }
+        try await backupCommand("backupPrepare", acknowledgement: "prepared")
+    }
+
+    public func reloadAfterBackup() async throws {
+        if hasStarted { try await backupCommand("backupResume", acknowledgement: "resumed") }
+        backupSuspended = false
+    }
+
+    private func checkBackupGeneration(_ generation: Int) throws {
+        guard !backupSuspended, generation == backupGeneration else { throw CancellationError() }
+    }
+
+    private func backupCommand(_ command: String, acknowledgement: String) async throws {
+        guard let resources = Bundle.main.resourcePath else { throw TVError.unsupported("Python 运行目录不可用") }
+        if backupCommandTask != nil, backupCommandName != command {
+            // A timed-out C call may still own the GIL. Do not let a resume race
+            // its later preparation and unexpectedly pause a fresh runtime.
+            _ = try await waitForBackupCommand()
+            backupCommandTask = nil; backupCommandResult = nil
+        }
+        if backupCommandTask == nil {
+            let input: [String: JSONValue] = ["command": .string(command), "timeoutSeconds": .number(20),
+                                             "backupGeneration": .number(Double(backupGeneration))]
+            let json = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
+            let worker = worker
+            let job = Task.detached { try await worker.immediate(resources: resources, json: json) }
+            backupCommandTask = job; backupCommandName = command; backupCommandResult = nil
+            Task { self.backupCommandResult = await job.result }
+        }
+        let response = try await waitForBackupCommand()
+        backupCommandTask = nil; backupCommandResult = nil; backupCommandName = nil
+        let value = try JSONDecoder().decode([String: JSONValue].self, from: Data(response.utf8))
+        guard value[acknowledgement] == .bool(true) else {
+            throw TVError.unsupported(value["error"]?.string ?? "Python 来源仍在结束任务，请稍后重试备份恢复。")
+        }
+    }
+
+    private func waitForBackupCommand() async throws -> String {
+        let deadline = ContinuousClock.now + .seconds(25)
+        while ContinuousClock.now < deadline {
+            if let result = backupCommandResult { return try result.get() }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw TVError.unsupported("Python 来源仍有原生任务运行，尚未开始恢复备份，请稍后重试。")
     }
 
     /// Scripts download again on demand, but profiles hold what spiders cache (sign-ins among it),

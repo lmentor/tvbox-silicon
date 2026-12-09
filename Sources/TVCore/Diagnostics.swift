@@ -159,7 +159,7 @@ public final class Diagnostics: @unchecked Sendable {
         guard handle == nil else { return }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                attributes: [.posixPermissions: 0o700])
-        // O_APPEND: other processes and app instances share these files;
+        // O_APPEND: other application processes share these files;
         // a plain handle writes at its own stale offset and overwrites their lines.
         let descriptor = open(file(0).path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }

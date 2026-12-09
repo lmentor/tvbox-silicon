@@ -105,7 +105,7 @@ import TVCore
             if groups.last?.id == value.id, groups.last?.loaded == true { return }
         }
         cancelDetails()
-        selectedSourceID = value.site.id; selected = value; groups = []
+        selectedSourceID = value.searchSourceID; selected = value; groups = []
         clearDetail()
         open(value)
     }
@@ -210,7 +210,7 @@ import TVCore
         selectionRevision = UUID()
         cancelDetails(); clearDetail()
         expiredRequest = nil
-        selectedSourceID = request.selection.site.id; selected = request.selection
+        selectedSourceID = request.selection.searchSourceID; selected = request.selection
         pending = request; retryRequest = request; loadingDetail = true
         let token = generation
         // Initial details share the automatic search budget. A later explicit tap

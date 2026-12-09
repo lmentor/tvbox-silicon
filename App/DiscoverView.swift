@@ -946,14 +946,28 @@ private struct DiscoverHeroBackground: View {
                         var remaining = items.makeIterator()
                         func enqueue(_ item: TMDBCatalog.Item) {
                             group.addTask {
-                                let response = try? await TMDBMatch.details(item.mediaType, id: item.id, season: nil)
+                                async let metadata = try? TMDBMatch.artworkDetails(item.mediaType, id: item.id)
+                                #if os(tvOS)
+                                let initialURL = item.backdrop ?? item.poster
+                                #else
+                                let initialURL = item.poster
+                                #endif
+                                // The list already carries a usable poster. Publish it while optional
+                                // logos/clean covers load, preserving the existing generation check.
+                                let initialPaint = if let initialURL { await DiscoverPainter.shared.paint(initialURL) } else { nil as DiscoverPaint? }
+                                if !Task.isCancelled, let initialPaint {
+                                    await state.receive(nil, paint: initialPaint, for: item, generation: generation)
+                                }
+                                let response = await metadata
                                 let details = response.flatMap { $0.id == item.id && $0.mediaType == item.mediaType ? $0 : nil }
                                 #if os(tvOS)
                                 let url = details?.backdrop ?? item.backdrop ?? item.poster
                                 #else
                                 let url = details?.heroPoster ?? item.poster
                                 #endif
-                                let paint = if let url { await DiscoverPainter.shared.paint(url) } else { nil as DiscoverPaint? }
+                                let paint = if url == initialURL { initialPaint }
+                                    else if let url { await DiscoverPainter.shared.paint(url) }
+                                    else { initialPaint }
                                 return (item, details, paint)
                             }
                         }

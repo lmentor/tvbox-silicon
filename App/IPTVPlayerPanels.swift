@@ -62,7 +62,7 @@ struct IPTVPanelScrollView<Target: Hashable, Content: View>: View {
 
 /// Observe the existing pan recognizer rather than introducing another drag
 /// gesture over station buttons or the guide's date picker on iOS 16.
-private struct IPTVPanelInitialReveal<Target: Hashable>: UIViewRepresentable {
+struct IPTVPanelInitialReveal<Target: Hashable>: UIViewRepresentable {
     let target: Target?
     let reveal: (Target) -> Void
 

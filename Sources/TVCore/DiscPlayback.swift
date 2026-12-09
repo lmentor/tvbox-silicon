@@ -1,5 +1,4 @@
 import Foundation
-import Network
 import TVDisc
 
 public struct DiscPlaybackChapter: Equatable, Sendable {
@@ -12,51 +11,140 @@ public struct DiscPlaybackTitle: Equatable, Sendable {
     public var chapterCount: Int? = nil
 }
 
+public enum DiscPlaybackFormat: Sendable { case bluray, dvd }
+
+protocol DiscStreamSource: AnyObject, Sendable {
+    var format: DiscPlaybackFormat { get }
+    var size: Int64 { get }
+    var networkBytesRead: Int64 { get }
+    var playlist: UInt32 { get }
+    var duration: Double { get }
+    var chapters: [DiscPlaybackChapter] { get }
+    var titles: [DiscPlaybackTitle] { get }
+    func read(offset: Int64, count: Int, cancellation: DiscCancellation) throws -> Data
+    func seekPosition(at time: Double, isCurrent: @escaping @Sendable () -> Bool) -> Int64?
+    func close()
+}
+
+extension DiscStreamSource {
+    var networkBytesRead: Int64 { 0 }
+    func seekPosition(at time: Double, isCurrent: @escaping @Sendable () -> Bool) -> Int64? { nil }
+}
+
 /// Main-title playback only. Disc recognition routes to a real UDF/MPLS reader;
 /// open fails when the source lacks random reads or contains no usable title.
 public enum DiscPlayback {
-    public static func canHandle(url: URL, format: String? = nil) -> Bool {
-        if ["iso", "udf", "bdmv", "mpls", "bluray"].contains(format?.lowercased() ?? "") { return true }
-        if ["iso", "udf", "bdmv", "mpls"].contains(url.pathExtension.lowercased()) { return true }
+    private static let hlsTypes: Set<String> = ["m3u8", "hls", "application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl"]
+    private static let mediaTypes: Set<String> = [
+        "mpd", "dash", "application/dash+xml", "ts", "m2ts", "mts", "mpegts", "video/mp2t", "vob", "mpg", "mpeg", "mpegps",
+        "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "video/mp4", "video/x-matroska", "video/mpeg", "video/webm", "video/quicktime"
+    ]
+    private static func typeHint(_ format: String?) -> String {
+        format?.lowercased().components(separatedBy: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
+    }
+
+    private static let imageTypes: Set<String> = ["iso", "udf", "bdmv", "mpls", "bluray", "dvd", "application/x-iso9660-image", "application/x-iso-image", "application/x-udf", "video/iso"]
+
+    private static func inputType(url: URL, format: String?, formatDeclared: Bool?) -> String {
+        let hint = typeHint(format), path = url.pathExtension.lowercased()
+        func recognized(_ type: String) -> Bool {
+            imageTypes.contains(type) || mediaTypes.contains(type) || hlsTypes.contains(type) || type.hasPrefix("audio/")
+        }
+        // Fresh normalized results distinguish an explicit format from a filename guess.
+        // A concrete format on older/programmatic descriptors still takes precedence;
+        // an image claim is checked against the first media bytes during preparation.
+        if formatDeclared != false, recognized(hint) { return hint }
+        if recognized(path) { return path }
+        return hint
+    }
+
+    public static func canHandle(url: URL, format: String? = nil, formatDeclared: Bool? = nil) -> Bool {
+        let type = inputType(url: url, format: format, formatDeclared: formatDeclared)
+        if imageTypes.contains(type) { return true }
+        if mediaTypes.contains(type) || hlsTypes.contains(type) || type.hasPrefix("audio/") { return false }
         guard url.isFileURL else { return false }
         var directory: ObjCBool = false
         return FileManager.default.fileExists(atPath: url.appendingPathComponent("BDMV").path, isDirectory: &directory) && directory.boolValue
             || url.lastPathComponent.uppercased() == "BDMV" && FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) && directory.boolValue
     }
 
+    /// An opaque subscription address can carry an already extracted title or playlist.
+    /// Probe only links advertised as discs. Valid Range responses reuse the DVD reader's first page.
+    public enum Input: Sendable {
+        case media(isHLS: Bool)
+        case title(DiscPlaybackResource)
+    }
+    public static func resolveInput(url: URL, headers: [String: String], format: String?, formatDeclared: Bool? = nil, playlist: UInt32?) async throws -> Input {
+        guard canHandle(url: url, format: format, formatDeclared: formatDeclared) else {
+            return .media(isHLS: hlsTypes.contains(inputType(url: url, format: format, formatDeclared: formatDeclared)))
+        }
+        do {
+            return .title(try await prepare(url: url, headers: headers, playlist: playlist))
+        } catch DiscError.playableStream(let isHLS) { return .media(isHLS: isHLS) }
+    }
+
     public static func prepare(url: URL, headers: [String: String] = [:], playlist: UInt32? = nil) async throws -> DiscPlaybackResource {
         let cancellation = DiscCancellation()
         return try await withTaskCancellationHandler {
-            let source = try await Task.detached(priority: .userInitiated) {
-                try NativeDiscSource.open(url: url, headers: headers, playlist: playlist, cancellation: cancellation)
+            let source: any DiscStreamSource = try await Task.detached(priority: .userInitiated) { () throws -> any DiscStreamSource in
+                var fallbackRemote: HttpRangeDiscSource?
+                do {
+                    if let dvd = try DVDDiscSource.openIfDVD(url: url, headers: headers, playlist: playlist, cancellation: cancellation, fallbackRemote: &fallbackRemote) { return dvd }
+                    return try NativeDiscSource.open(url: url, headers: headers, playlist: playlist, cancellation: cancellation, preparedRemote: fallbackRemote)
+                } catch { fallbackRemote?.cancel(); throw error }
             }.value
             do {
                 try cancellation.check()
-                let server = DiscStreamServer(source: source)
-                let address = try await server.start(cancellation: cancellation)
-                try cancellation.check()
-                return DiscPlaybackResource(playbackURL: address, source: source, server: server)
+                return DiscPlaybackResource(playbackURL: url, source: source, cancellation: cancellation)
             } catch { source.close(); throw error }
         } onCancel: { cancellation.cancel() }
     }
 }
 
-/// The session retains this for as long as KSPlayer can request the local URL.
+/// Each decoder reads the selected title at its own offset on the original source.
 /// close interrupts outstanding upstream reads before destroying native state.
 public final class DiscPlaybackResource: @unchecked Sendable {
     public let playbackURL: URL
+    public let format: DiscPlaybackFormat
     public let duration: Double
     public let playlist: UInt32
     public let chapters: [DiscPlaybackChapter]
     public let titles: [DiscPlaybackTitle]
-    public var isAvailable: Bool { server.isAvailable }
-    private let source: NativeDiscSource
-    private let server: DiscStreamServer
-    fileprivate init(playbackURL: URL, source: NativeDiscSource, server: DiscStreamServer) {
-        self.playbackURL = playbackURL; self.source = source; self.server = server
-        duration = source.duration; playlist = source.playlist; chapters = source.chapters; titles = source.titles
+    public var isAvailable: Bool { !cancellation.isCancelled }
+    public var size: Int64 { source.size }
+    /// Bytes delivered by the source URL, including prefetch. Replaying a cached
+    /// sector or reading a local image contributes no network traffic.
+    public var networkBytesRead: Int64 { source.networkBytesRead }
+    private let source: any DiscStreamSource
+    private let cancellation: DiscCancellation
+    init(playbackURL: URL, source: any DiscStreamSource, cancellation: DiscCancellation) {
+        self.playbackURL = playbackURL; self.source = source; self.cancellation = cancellation
+        format = source.format; duration = source.duration; playlist = source.playlist; chapters = source.chapters; titles = source.titles
     }
-    public func close() { server.close(); source.close() }
+    /// FFmpeg callback convention: zero is the end of the selected title, a negative errno is failure.
+    /// An empty read before the title end is a broken source, never ordinary EOF.
+    public func read(at offset: Int64, into buffer: UnsafeMutablePointer<UInt8>, count: Int32, cancellation request: DiscCancellation) -> Int32 {
+        guard offset >= 0, offset <= size, count > 0 else { return -EINVAL }
+        guard !cancellation.isCancelled, !request.isCancelled else { return -ECANCELED }
+        guard offset < size else { return 0 }
+        let wanted = Int(min(Int64(count), 256 << 10, size - offset))
+        do {
+            let data = try source.read(offset: offset, count: wanted, cancellation: request)
+            try cancellation.check(); try request.check()
+            guard !data.isEmpty, data.count <= wanted else { return -EIO }
+            data.copyBytes(to: buffer, count: data.count)
+            return Int32(data.count)
+        } catch DiscError.cancelled { return -ECANCELED }
+        catch DiscError.timeout { return -ETIMEDOUT }
+        catch { return -EIO }
+    }
+
+    public func close() { cancellation.cancel(); source.close() }
+    /// Called on the demux worker, never on the UI thread. A hint only: the
+    /// decoder must still verify a preceding random-access picture.
+    public func seekPosition(at time: Double, isCurrent: @escaping @Sendable () -> Bool) -> Int64? {
+        source.seekPosition(at: time, isCurrent: isCurrent)
+    }
     deinit { close() }
 }
 
@@ -65,8 +153,10 @@ private let readDiscBlocks: @convention(c) (UnsafeMutableRawPointer?, UnsafeMuta
     return Unmanaged<NativeDiscSource>.fromOpaque(context).takeUnretainedValue().readBlocks(buffer: buffer, lba: lba, count: blocks)
 }
 
-private final class NativeDiscSource: @unchecked Sendable {
-    private let io = NSLock(), errors = NSLock()
+private final class NativeDiscSource: DiscStreamSource, @unchecked Sendable {
+    let format = DiscPlaybackFormat.bluray
+    var networkBytesRead: Int64 { remote?.downloadedBytes ?? 0 }
+    private let io = NSLock(), errors = NSLock(), indexLifetime = NSLock()
     private var handle: OpaquePointer?
     private var remote: HttpRangeDiscSource?
     private let cancellation: DiscCancellation
@@ -80,7 +170,7 @@ private final class NativeDiscSource: @unchecked Sendable {
     private(set) var titles: [DiscPlaybackTitle] = []
     private init(cancellation: DiscCancellation) { self.cancellation = cancellation; readCancellation = cancellation }
 
-    static func open(url: URL, headers: [String: String], playlist: UInt32?, cancellation: DiscCancellation) throws -> NativeDiscSource {
+    static func open(url: URL, headers: [String: String], playlist: UInt32?, cancellation: DiscCancellation, preparedRemote: HttpRangeDiscSource?) throws -> NativeDiscSource {
         try cancellation.check()
         if let playlist, playlist > 99999 { throw DiscError.playlistNotFound(Int(playlist)) }
         let disc = NativeDiscSource(cancellation: cancellation)
@@ -99,7 +189,9 @@ private final class NativeDiscSource: @unchecked Sendable {
             opened = local.path.withCString { tvd_open_path(handle, $0) }
         } else if ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
             guard !["bdmv", "mpls"].contains(url.pathExtension.lowercased()) else { throw DiscError.remoteDirectory }
-            let source = try HttpRangeDiscSource(url: url, headers: headers)
+            // The DVD probe already validated and cached UDF metadata. Keep its
+            // transport and resource identity for this preparation only.
+            let source = try preparedRemote ?? HttpRangeDiscSource(url: url, headers: headers)
             disc.remote = source
             disc.observation = cancellation.observe { [weak source] in source?.cancel() }
             opened = tvd_open_stream(handle, Unmanaged.passUnretained(disc).toOpaque(), readDiscBlocks)
@@ -139,6 +231,7 @@ private final class NativeDiscSource: @unchecked Sendable {
             index += 1
         }
         try cancellation.check()
+        disc.remote?.selectedTitle(size: disc.size, duration: title.duration)
         return disc
     }
 
@@ -175,136 +268,23 @@ private final class NativeDiscSource: @unchecked Sendable {
         bytes.count = Int(n)
         return bytes
     }
+    func seekPosition(at time: Double, isCurrent: @escaping @Sendable () -> Bool) -> Int64? {
+        guard time.isFinite, time >= 0, time < Double(UInt64.max) / 90_000 else { return nil }
+        guard isCurrent() else { return nil }
+        // The CLPI/navigation snapshot is immutable after title selection.
+        // This lock protects only its lifetime, never native/network reads.
+        indexLifetime.lock(); defer { indexLifetime.unlock() }
+        guard !cancellation.isCancelled, isCurrent(), readError == nil, let handle else { return nil }
+        let position = tvd_seek_timestamp(handle, UInt64(time * 90_000))
+        guard !cancellation.isCancelled, isCurrent(), readError == nil, position >= 0, position < size else { return nil }
+        return position
+    }
     func close() {
         cancellation.cancel(); remote?.cancel()
         io.lock(); defer { io.unlock() }
+        indexLifetime.lock(); defer { indexLifetime.unlock() }
         if let handle { tvd_close(handle); self.handle = nil }
         if let observation { cancellation.remove(observation); self.observation = nil }
-    }
-    deinit { close() }
-}
-
-/// A bounded loopback stream: each send waits for its preceding 256 KiB chunk.
-/// Multiple seeks share a serialized native reader and use independent cancel tokens.
-private final class DiscStreamServer: @unchecked Sendable {
-    private let source: NativeDiscSource
-    private let token = UUID().uuidString.lowercased()
-    private let lock = NSLock()
-    private let queue = DispatchQueue(label: "yingxia.disc.http", qos: .userInitiated, attributes: .concurrent)
-    private var listener: NWListener?
-    private var clients: [ObjectIdentifier: NWConnection] = [:]
-    private var stopped = false
-    init(source: NativeDiscSource) { self.source = source }
-    var isAvailable: Bool { lock.withLock { !stopped && listener?.state == .ready } }
-
-    func start(cancellation: DiscCancellation) async throws -> URL {
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        let listener = try NWListener(using: parameters)
-        lock.withLock { self.listener = listener }
-        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) ?? connection.cancel() }
-        let ready = OneShot<URL>()
-        let observation = cancellation.observe { [weak self] in self?.close(); ready.resume(.failure(DiscError.cancelled)) }
-        defer { cancellation.remove(observation) }
-        return try await withCheckedThrowingContinuation { continuation in
-            ready.set(continuation)
-            if cancellation.isCancelled { ready.resume(.failure(DiscError.cancelled)); return }
-            listener.stateUpdateHandler = { [weak listener, token] state in
-                switch state {
-                case .ready:
-                    guard let port = listener?.port else { return }
-                    ready.resume(.success(URL(string: "http://127.0.0.1:\(port.rawValue)/\(token)/title.m2ts")!))
-                case .failed(let error): ready.resume(.failure(error))
-                case .cancelled: ready.resume(.failure(DiscError.cancelled))
-                default: break
-                }
-            }
-            listener.start(queue: queue)
-        }
-    }
-    private func accept(_ connection: NWConnection) {
-        let id = ObjectIdentifier(connection), request = DiscCancellation()
-        let accepted = lock.withLock { () -> Bool in
-            guard !stopped else { return false }; clients[id] = connection; return true
-        }
-        guard accepted else { connection.cancel(); return }
-        connection.stateUpdateHandler = { [weak self, weak connection] state in
-            if case .cancelled = state { request.cancel(); self?.removeClient(id) }
-            else if case .failed = state { request.cancel(); self?.removeClient(id); connection?.cancel() }
-        }
-        connection.start(queue: queue)
-        receive(connection, bytes: Data(), cancellation: request)
-    }
-    private func removeClient(_ id: ObjectIdentifier) { _ = lock.withLock { clients.removeValue(forKey: id) } }
-    private func receive(_ connection: NWConnection, bytes: Data, cancellation: DiscCancellation) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, complete, error in
-            guard let self else { connection.cancel(); return }
-            var buffer = bytes
-            if let data { buffer.append(data) }
-            if buffer.range(of: Data("\r\n\r\n".utf8)) != nil { serve(connection, bytes: buffer, cancellation: cancellation) }
-            else if complete || error != nil || buffer.count >= 16384 { connection.cancel() }
-            else { receive(connection, bytes: buffer, cancellation: cancellation) }
-        }
-    }
-    private func serve(_ connection: NWConnection, bytes: Data, cancellation: DiscCancellation) {
-        let lines = String(decoding: bytes, as: UTF8.self).components(separatedBy: "\r\n")
-        let fields = (lines.first ?? "").split(separator: " ")
-        guard fields.count >= 2, fields[0] == "GET" || fields[0] == "HEAD" else { respond(connection, status: 405); return }
-        guard fields[1] == "/\(token)/title.m2ts" else { respond(connection, status: 404); return }
-        let size = source.size
-        var start: Int64 = 0, end = size - 1, status = 200
-        if let header = lines.dropFirst().first(where: { $0.lowercased().hasPrefix("range:") }) {
-            let value = header.dropFirst(6).trimmingCharacters(in: .whitespaces)
-            guard value.lowercased().hasPrefix("bytes="), !value.contains(",") else { respond(connection, status: 416, extra: "Content-Range: bytes */\(size)\r\n"); return }
-            let parts = value.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
-            guard parts.count == 2 else { respond(connection, status: 416); return }
-            if parts[0].isEmpty {
-                guard let suffix = Int64(parts[1]), suffix > 0 else { respond(connection, status: 416); return }
-                start = max(0, size - suffix)
-            } else {
-                guard let low = Int64(parts[0]), low >= 0 else { respond(connection, status: 416); return }
-                start = low
-                if !parts[1].isEmpty {
-                    guard let high = Int64(parts[1]) else { respond(connection, status: 416); return }
-                    end = min(end, high)
-                }
-            }
-            guard start <= end, start < size else { respond(connection, status: 416, extra: "Content-Range: bytes */\(size)\r\n"); return }
-            status = 206
-        }
-        let extra = status == 206 ? "Content-Range: bytes \(start)-\(end)/\(size)\r\n" : ""
-        let header = Self.header(status: status, length: end - start + 1, extra: extra)
-        let lower = start, upper = end
-        connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
-            guard error == nil, fields[0] != "HEAD", let self else { connection.cancel(); return }
-            pump(connection, offset: lower, end: upper, cancellation: cancellation)
-        })
-    }
-    private func pump(_ connection: NWConnection, offset: Int64, end: Int64, cancellation: DiscCancellation) {
-        guard offset <= end, !cancellation.isCancelled else { connection.cancel(); return }
-        do {
-            let data = try source.read(offset: offset, count: Int(min(256 * 1024, end - offset + 1)), cancellation: cancellation)
-            guard !data.isEmpty else { connection.cancel(); return }
-            connection.send(content: data, completion: .contentProcessed { [weak self] error in
-                guard error == nil, let self else { connection.cancel(); return }
-                pump(connection, offset: offset + Int64(data.count), end: end, cancellation: cancellation)
-            })
-        } catch { cancellation.cancel(); connection.cancel() }
-    }
-    private static func header(status: Int, length: Int64, extra: String = "") -> String {
-        let reason = [200: "OK", 206: "Partial Content", 404: "Not Found", 405: "Method Not Allowed", 416: "Range Not Satisfiable"][status] ?? "Error"
-        return "HTTP/1.1 \(status) \(reason)\r\nContent-Type: video/mp2t\r\nContent-Length: \(length)\r\nAccept-Ranges: bytes\r\n\(extra)Connection: close\r\n\r\n"
-    }
-    private func respond(_ connection: NWConnection, status: Int, extra: String = "") {
-        connection.send(content: Data(Self.header(status: status, length: 0, extra: extra).utf8), completion: .contentProcessed { _ in connection.cancel() })
-    }
-    func close() {
-        let snapshot = lock.withLock { () -> (NWListener?, [NWConnection]) in
-            stopped = true
-            let snapshot = (listener, Array(clients.values)); listener = nil; clients.removeAll()
-            return snapshot
-        }
-        snapshot.0?.cancel(); snapshot.1.forEach { $0.cancel() }
     }
     deinit { close() }
 }

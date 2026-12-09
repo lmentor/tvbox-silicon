@@ -162,6 +162,7 @@ struct MusicDownloadsView: View {
             }
             .fixedSize()
             .tvFocusSection()
+            MusicQueueAppendButton(tracks: tracks).controlButton()
         }
     }
 }
@@ -276,6 +277,7 @@ struct MusicDownloadedCollectionView: View {
             }
             .fixedSize()
             .tvFocusSection()
+            MusicQueueAppendButton(tracks: tracks).controlButton()
         }
     }
 }

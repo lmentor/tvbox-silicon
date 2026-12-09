@@ -1,4 +1,4 @@
-#include "TVMedia.h"
+#include "TVMByteIO.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -144,6 +144,11 @@ void tvm_audio_free(TVMAudioSample *sample) {
 
 int tvm_audio_sample(const char *url, const char *headers, int wanted, double seconds, double duration,
                      void *context, TVMInterruptFunction interrupted, TVMAudioSample *sample) {
+    return tvm_audio_sample_source(url, headers, wanted, seconds, duration, context, interrupted, sample, NULL, 0);
+}
+
+int tvm_audio_sample_source(const char *url, const char *headers, int wanted, double seconds, double duration,
+                     void *context, TVMInterruptFunction interrupted, TVMAudioSample *sample, const TVMByteSource *source, int isHLS) {
     if (!sample) return AVERROR(EINVAL);
     memset(sample, 0, sizeof *sample);
     if (!url || !*url || !isfinite(seconds) || seconds < 0 || seconds > 1e9 ||
@@ -161,6 +166,18 @@ int tvm_audio_sample(const char *url, const char *headers, int wanted, double se
     if (!format) return status;
     format->opaque = &request;
     format->interrupt_callback = (AVIOInterruptCB){ audio_interrupted, &request };
+    TVMByteIO byteInput = { .source = source, .remaining = &request.remaining,
+        .maxSeeks = TVA_MAX_SEEKS, .interrupt = format->interrupt_callback };
+    AVIOContext *customIO = NULL;
+    const AVInputFormat *customFormat = isHLS ? av_find_input_format("hls") : NULL;
+    if (source) {
+        if (!source->read || source->size <= 0 || !source->demuxer ||
+            !(customFormat = av_find_input_format(source->demuxer))) { status = AVERROR(EINVAL); goto cleanup; }
+        customIO = tvm_byte_open(&byteInput);
+        if (!customIO) { status = AVERROR(ENOMEM); goto cleanup; }
+        format->pb = customIO;
+        format->flags |= AVFMT_FLAG_CUSTOM_IO;
+    }
     format->io_open = audio_io_open; format->io_close2 = audio_io_close;
     format->probesize = 1 << 20; format->max_analyze_duration = 1500000;
     format->max_probe_packets = 256; format->max_streams = 64;
@@ -176,7 +193,7 @@ int tvm_audio_sample(const char *url, const char *headers, int wanted, double se
     av_dict_set(&options, "m3u8_hold_counters", "4", 0);
     av_dict_set(&options, "skip_estimate_duration_from_pts", "1", 0);
     if (headers && *headers) av_dict_set(&options, "headers", headers, 0);
-    status = avformat_open_input(&format, url, NULL, &options);
+    status = avformat_open_input(&format, url, customFormat, &options);
     av_dict_free(&options);
     if (status < 0) goto cleanup;
     status = avformat_find_stream_info(format, NULL);
@@ -271,6 +288,8 @@ cleanup:
     av_free(converted); av_dict_free(&options);
     swr_free(&resampler); av_frame_free(&frame); av_packet_free(&packet);
     avcodec_free_context(&decoder); avformat_close_input(&format);
+    tvm_byte_close(&customIO);
+    if (byteInput.error) status = byteInput.error;
     // HLS may swallow an unsuccessful segment open and report ordinary EOF.
     // A resource/transport failure must not publish a truncated speech window.
     if (request.ioError) status = request.ioError;

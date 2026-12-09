@@ -77,7 +77,7 @@ struct SearchResultCache {
         }
         for result in results {
             bytes += 256; items += 1
-            text(result.site.key); text(result.site.name); text(result.site.api); text(result.error)
+            text(result.site.key); text(result.site.name); text(result.site.api); text(result.error); text(result.requestKeyword)
             for (key, value) in result.site.raw { text(key); json(value) }
             for video in result.page?.videos ?? [] {
                 bytes += 384; items += 1

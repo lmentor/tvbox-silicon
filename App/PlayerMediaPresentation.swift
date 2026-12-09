@@ -111,15 +111,86 @@ struct PlayerTitleLogo: View {
     }
 }
 
+
+/// Value snapshots cross to the worker; UIKit and playback state stay on main.
+struct PlayerMediaBadgeRequest: Hashable, Sendable {
+    let catalogRevision: UUID
+    let title: String
+    let overrides: [String: String]
+    let audioCodec: String?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.catalogRevision == rhs.catalogRevision && lhs.title.utf8.elementsEqual(rhs.title.utf8)
+            && lhs.audioCodec.map { Data($0.utf8) } == rhs.audioCodec.map { Data($0.utf8) }
+            && lhs.overrides.count == rhs.overrides.count
+            && lhs.overrides.allSatisfy { key, value in
+                rhs.overrides[key].map { value.utf8.elementsEqual($0.utf8) } ?? false
+            }
+    }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(catalogRevision); hasher.combine(Data(title.utf8))
+        hasher.combine(audioCodec.map { Data($0.utf8) })
+        for key in overrides.keys.sorted() { hasher.combine(key); hasher.combine(Data(overrides[key]!.utf8)) }
+    }
+    func matches(in catalog: PlayerBadgeRules) -> [PlayerBadgeRules.Row] {
+        guard !Task.isCancelled else { return [] }
+        var overrides = overrides
+        if let format = audioCodec, !format.isEmpty {
+            let codec = format.lowercased()
+            var name = ["eac3":"DDP", "ac3":"Dolby Digital", "dts":"DTS"][codec] ?? codec
+            if ["eac3", "truehd"].contains(codec), title.range(of: #"\batmos\b"#, options: [.regularExpression, .caseInsensitive]) != nil { name = "Dolby Atmos" }
+            if codec == "dts" {
+                if title.range(of: #"dts[\s._:-]*x\b"#, options: [.regularExpression, .caseInsensitive]) != nil { name = "DTS:X" }
+                else if title.range(of: #"dts[\s._-]*hd[\s._-]*(?:hra|high)"#, options: [.regularExpression, .caseInsensitive]) != nil { name = "DTS-HD HRA" }
+                else if title.range(of: #"dts[\s._-]*hd"#, options: [.regularExpression, .caseInsensitive]) != nil { name = "DTS-HD MA" }
+            }
+            overrides["audio-tech"] = name
+        }
+        return catalog.matches(title: title, overrides: overrides, cancelled: { Task.isCancelled })
+    }
+}
+
+@MainActor @Perceptible final class PlayerMediaBadgeModel {
+    private struct Result {
+        let request: PlayerMediaBadgeRequest
+        let rows: [PlayerBadgeRules.Row]
+    }
+    private var result: Result?
+    @PerceptionIgnored private var revision = UUID()
+
+    func rows(for request: PlayerMediaBadgeRequest?) -> [PlayerBadgeRules.Row] {
+        guard let request, let result, result.request == request else { return [] }
+        return result.rows
+    }
+    func load(_ request: PlayerMediaBadgeRequest?, catalog: PlayerBadgeRules?) async {
+        guard !Task.isCancelled else { return }
+        let run = UUID(); revision = run
+        guard let request, let catalog, request.catalogRevision == catalog.revision else { result = nil; return }
+        if result?.request == request { return }
+        result = nil
+        // This explicit worker does not inherit MainActor on the iOS 16 toolchain.
+        let worker = Task.detached(priority: .userInitiated) { request.matches(in: catalog) }
+        let rows = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        guard !Task.isCancelled, revision == run else { return }
+        result = Result(request: request, rows: rows)
+    }
+}
+
 /// Artwork is packaged with the app, so badge presentation never mixes in temporary
 /// text labels while a network image is loading or unavailable.
 struct PlayerMediaBadges: View {
     @AppStorage(LocalMediaBadgeStore.enabledKey) private var enabled = true
     @State private var selected = LocalMediaBadgeStore.load().active
     @State private var catalog = LocalMediaBadgeStore.load().active.rules
+    @State private var matching = PlayerMediaBadgeModel()
     let session: PlaybackSession
     let channel: Channel
-    private var badges: [PlayerBadgeRules.Row] {
+    private var matchRequest: PlayerMediaBadgeRequest? {
+        guard enabled, session.presents(channel), let catalog else { return nil }
         let info = session.engine.playbackInfo
         let title = [channel.name, channel.historyContext?.videoName, channel.historyContext?.episodeName].compactMap { $0 }.joined(separator: " ")
         var overrides: [String: String] = [:]
@@ -136,31 +207,26 @@ struct PlayerMediaBadges: View {
             let rate = [23.976, 29.97, 59.94, 119.88].first { abs($0 - fps) < 0.005 } ?? (fps * 100).rounded() / 100
             overrides["gfr"] = "\(rate)fps"
         }
-        if let format = session.engine.tracks.first(where: { $0.kind == .audio && $0.selected })?.codec, !format.isEmpty {
-            let codec = format.lowercased()
-            var name = ["eac3":"DDP", "ac3":"Dolby Digital", "dts":"DTS"][codec] ?? codec
-            if ["eac3", "truehd"].contains(codec), title.range(of: #"\batmos\b"#, options: [.regularExpression, .caseInsensitive]) != nil { name = "Dolby Atmos" }
-            if codec == "dts" {
-                if title.range(of: #"dts[\s._:-]*x\b"#, options: [.regularExpression, .caseInsensitive]) != nil { name = "DTS:X" }
-                else if title.range(of: #"dts[\s._-]*hd[\s._-]*(?:hra|high)"#, options: [.regularExpression, .caseInsensitive]) != nil { name = "DTS-HD HRA" }
-                else if title.range(of: #"dts[\s._-]*hd"#, options: [.regularExpression, .caseInsensitive]) != nil { name = "DTS-HD MA" }
-            }
-            overrides["audio-tech"] = name
-        }
+        let audioCodec = session.engine.tracks.first(where: { $0.kind == .audio && $0.selected })?.codec
         if let channels = info.channels, channels > 0 { overrides["gc"] = [2:"2.0",6:"5.1",7:"6.1",8:"7.1"][channels] ?? "" }
         if let depth = session.engine.videoBitDepth, depth > 0 { overrides["bit-depth"] = "\(depth)bit" }
-        return catalog?.matches(title: title, overrides: overrides) ?? []
+        return PlayerMediaBadgeRequest(catalogRevision: catalog.revision, title: title, overrides: overrides, audioCodec: audioCodec)
     }
     var body: some View {
         WithPerceptionTracking {
+            let request = matchRequest
             PlayerBadgeFlow(spacing: 7) {
-                ForEach(enabled ? badges : []) { badge in
+                ForEach(matching.rows(for: request)) { badge in
                     LocalMediaBadgeImage(badge: badge, builtin: selected.isBuiltin)
                 }
             }
             .shadow(color: .black.opacity(0.6), radius: 3, y: 1)
             .accessibilityElement(children: .combine).accessibilityLabel("媒体规格")
             .accessibilityIdentifier("player.badges")
+            .task(id: request) { await matching.load(request, catalog: catalog) }
+            .task(id: enabled && selected.data.isEmpty ? selected.id : nil) {
+                if enabled { await LocalMediaBadgeStore.refreshMissingAfterBackup(activeOnly: true) }
+            }
             .onReceive(NotificationCenter.default.publisher(for: LocalMediaBadgeStore.changed)) { _ in
                 selected = LocalMediaBadgeStore.load().active; catalog = selected.rules
             }

@@ -608,7 +608,9 @@ struct WatchNowTVCategoryRail: View {
     private(set) var rows: [String: Row] = [:]
     @PerceptionIgnored private var loading: Set<String> = []
 
-    static func key(category: String, client: CatalogClient) -> String { "\(client.origin)|\(client.site.key)|\(category)" }
+    static func key(category: String, client: CatalogClient) -> String {
+        LocalCatalogIdentity.key(site: client.site, origin: client.origin, jarURL: client.jarURL) + "|" + category
+    }
 
     func load(category: String, client: CatalogClient) {
         let key = Self.key(category: category, client: client)

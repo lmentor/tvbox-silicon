@@ -233,6 +233,11 @@ public final class MangaCookieJar: @unchecked Sendable {
 
     public static func webCookies(_ key: String) -> [HTTPCookie] { sourceJars.jar(key).allCookies() }
 
+    public static func reloadAfterBackup() {
+        shared.lock.withLock { shared.cookies.removeAll(); shared.loaded = false }
+        sourceJars.lock.withLock { sourceJars.jars.removeAll() }
+    }
+
     /// Browser challenge cookies are tied to the exact browser user agent. Keep
     /// source-authored API agents on requests that do not carry that cookie.
     func clearanceUserAgent(for url: URL) -> String? {

@@ -4,7 +4,9 @@ import http from 'node:http';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { networkInterfaces } from 'node:os';
 import { MobileServices } from './mobile-services.mjs';
+import { usesBundlePlayback } from './mobile-playback.mjs';
 import { mobileFetch } from './mobile-fetch.mjs';
 import { pushPlayBody, pushSupportResult, sourcePushPlayback } from './push-playback.mjs';
 import { BundleWorker } from './bundle-worker.mjs';
@@ -215,6 +217,41 @@ function playable(text) {
 const bundlePool = new BundlePool({ log });
 const bundles = bundlePool.entries; // bundle + profile -> bounded worker entry
 const workers = new Set(); // Includes bundles still loading their config/startup.
+let backupSuspended = false, backupGeneration = 0, backupPreparation = null;
+let backupGenerationInitialized = false;
+
+async function prepareForBackupRestore(generation) {
+    if (!backupSuspended) { backupSuspended = true; backupGeneration++; }
+    backupGenerationInitialized = true;
+    if (Number.isSafeInteger(generation)) { backupGeneration = generation; backupGenerationInitialized = true; }
+    if (!backupPreparation) backupPreparation = (async () => {
+        const entries = [...bundles.values()];
+        for (const entry of entries) entry.controller.abort();
+        const handlers = sourceFence.cancelAllAndWait();
+        const retiring = [...workers].map(instance => instance.terminate());
+        await Promise.all(retiring);
+        // A startup can still be waiting to open its message bridge. Its
+        // generation check prevents worker creation after the first drain.
+        await Promise.allSettled(entries.map(entry => entry.pending));
+        await Promise.all([...workers].map(instance => instance.terminate()));
+        await handlers;
+        for (const entry of entries) { bundlePool.remove(entry); bundlePool.releaseResident(entry); }
+        return { prepared: true };
+    })();
+    let timer;
+    try {
+        return await Promise.race([backupPreparation, new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('来源仍在结束任务，尚未开始恢复备份，请稍后重试。')), 20_000);
+        })]);
+    } finally { clearTimeout(timer); }
+}
+
+async function resumeAfterBackupRestore(generation) {
+    if (backupPreparation) await prepareForBackupRestore();
+    if (Number.isSafeInteger(generation)) { backupGeneration = generation; backupGenerationInitialized = true; }
+    backupPreparation = null; backupSuspended = false;
+    return { resumed: true };
+}
 let proxy = null;
 let proxyKey = 'null';
 function useProxy(value) {
@@ -237,11 +274,14 @@ function updateProxy(instance) {
     return pending;
 }
 async function start(input, evict) {
+    const generation = backupGeneration;
+    if (backupSuspended) throw new Error('备份恢复期间暂停来源运行');
     const context = sourceContext();
     const messages = createMessages(context);
     let instance;
     try {
         await listen(messages);
+        if (backupSuspended || generation !== backupGeneration) throw new Error('来源启动已被备份恢复取消');
         const initialProxyKey = proxyKey;
         instance = new BundleWorker({ bundle: input.bundle, api: input.api, profile: input.profile,
             messagesPort: messages.address().port, proxy }, () => {
@@ -253,6 +293,7 @@ async function start(input, evict) {
         Object.assign(instance, { context, messages, proxyKey: initialProxyKey });
         workers.add(instance);
         await instance.ready;
+        if (backupSuspended || generation !== backupGeneration) throw new Error('来源启动已被备份恢复取消');
         // A proxy may have changed while this worker loaded its remote config.
         await updateProxy(instance);
         return instance;
@@ -273,32 +314,82 @@ function sharedSignIns(accounts) {
     const shares = Object.entries(sharedDrives)
         .map(([drive, key]) => ({ drive, route: `/website/api/credential/${drive}/cookie`, value: String(accounts[key] || '').trim() }));
     // A bundle from before Xunlei sign-ins lacks this address; the other drives still pass.
-    shares.push({ drive: 'thunder', route: '/website/api/thunder/config', value: accounts.xunlei ? JSON.stringify(accounts.xunlei) : '', optional: true });
+    shares.push({ drive: 'thunder', route: '/website/api/thunder/config', value: accounts.xunlei ? JSON.stringify(accounts.xunlei) : '' });
     return shares;
 }
-async function shareAccounts(instance, accountsFile, profile) {
-    if (!accountsFile || instance.takesAccounts === false) return;
-    let stamp;
-    try { stamp = fs.statSync(accountsFile).mtimeMs; } catch { return; }
-    if (stamp === instance.accountsStamp) return;
-    instance.accountsStamp = stamp;
-    const accounts = JSON.parse(fs.readFileSync(accountsFile, 'utf8'));
+const accountWrites = new Map();
+async function shareAccounts(instance, accountsFile, profile, signal) {
+    const generation = backupGeneration;
+    if (!accountsFile) return false;
+    // An updated bundle has a new worker, but retains the same profile. Serialize
+    // across versions and re-read the latest account file after the previous write.
+    while (!backupSuspended && generation === backupGeneration && !instance.closed) {
+        signal.throwIfAborted();
+        let contents;
+        try { contents = fs.readFileSync(accountsFile, 'utf8'); }
+        catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+        const pending = accountWrites.get(profile);
+        if (pending) {
+            if (pending.instance === instance && pending.contents === contents) return await pending.work;
+            await pending.work.catch(() => {});
+            continue;
+        }
+        const state = { instance, contents, work: writeAccounts(instance, JSON.parse(contents), profile, generation) };
+        accountWrites.set(profile, state);
+        try { return await state.work; }
+        finally { if (accountWrites.get(profile) === state) accountWrites.delete(profile); }
+    }
+    return false;
+}
+async function writeAccounts(instance, accounts, profile, generation) {
     const givenFile = `${profile}/yingxia-accounts.json`;
     let given = {};
     try { given = JSON.parse(fs.readFileSync(givenFile, 'utf8')); } catch { }
     const digest = text => crypto.createHash('sha256').update(text).digest('hex');
+    const signal = AbortSignal.any([instance.controller.signal, AbortSignal.timeout(8_000)]);
+    instance.unsupportedAccountRoutes ??= new Set();
     let changed = false;
-    for (const { drive, route, value, optional } of sharedSignIns(accounts)) {
-        if (!value || given[drive] === digest(value)) continue;
-        const { status, text } = await request(`http://127.0.0.1:${instance.port}${route}`,
-            { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value }) });
-        // The config center answers {code: 0}; anything else is a bundle without one.
-        let saved = false;
-        try { saved = status >= 200 && status < 300 && JSON.parse(text).code === 0; } catch { }
-        if (!saved) { if (optional) continue; instance.takesAccounts = false; break; }
-        given[drive] = digest(value); changed = true; log('CATPAW_ACCOUNT', drive);
+    for (const { drive, route, value } of sharedSignIns(accounts)) {
+        if (!value || given[drive] === digest(value) || instance.unsupportedAccountRoutes.has(route)) continue;
+        let answer;
+        try {
+            answer = await request(`http://127.0.0.1:${instance.port}${route}`, {
+                method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value }),
+                signal, maximumBytes: 64 * 1024,
+            });
+        } catch (error) { if (signal.aborted) break; throw error; }
+        if (backupSuspended || instance.closed || generation !== backupGeneration) return false;
+        if ([404, 405].includes(answer.status)) { instance.unsupportedAccountRoutes.add(route); continue; }
+        let saved;
+        try { saved = answer.status >= 200 && answer.status < 300 && JSON.parse(answer.text).code === 0; } catch { }
+        if (!saved) continue;
+        given[drive] = digest(value);
+        const temporary = givenFile + '.tmp';
+        try {
+            fs.writeFileSync(temporary, JSON.stringify(given));
+            fs.renameSync(temporary, givenFile);
+        } finally { fs.rmSync(temporary, { force: true }); }
+        changed = true; log('CATPAW_ACCOUNT', drive);
     }
-    if (changed) fs.writeFileSync(givenFile, JSON.stringify(given));
+    return changed;
+}
+function needsDriveAccounts(params) {
+    // Bili's own video routes use its site cookie. A cold history resume calls
+    // both detail and play, even when another site is still syncing drive logins.
+    if (params.catPawOpen === '/spider/bili_all/3' && ('ids' in params || 'play' in params)) return false;
+    return ['ids', 'play', 'pushSupport', 'catWebsite', 'catLogin', 'catSubtitleProxy'].some(key => key in params);
+}
+function accountChallenge(code, message) {
+    return [401, 403].includes(Number(code)) || /配置中心.*(?:登录|Cookie)|(?:登录|Cookie).*配置中心/i.test(message || '');
+}
+function browseChallenge(text) {
+    // Public catalogs can contain megabytes of metadata. Only inspect an
+    // error envelope when it actually mentions authentication.
+    if (typeof text !== 'string' || text.length > 32_768 || !/(?:401|403|配置中心)/.test(text)) return false;
+    try {
+        const body = JSON.parse(text);
+        return accountChallenge(body?.code, body?.msg || body?.message || body?.error);
+    } catch { return false; }
 }
 // Bundles keep their sites' connections open in their own keep-alive agents (the 9280.kstore.vip bundle's shared axios,
 // used by its 秒播 sites), and reuse one the far end has since dropped: a server's idle timeout, or a proxy or NAT
@@ -413,6 +504,19 @@ async function call(instance, params, signal, searchOperation) {
         await send(api + '/init', {}).catch(error => { if (error.status !== 404) throw error; });
         instance.started.add(api);
     }
+    if (params.catSubtitleProxy) {
+        const url = new URL(params.catSubtitleProxy);
+        if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(url.hostname) || !url.port ||
+            url.username || url.password || !url.pathname.startsWith(api + '/proxy/'))
+            throw new Error('Invalid source subtitle proxy');
+        // The saved playback response can outlive the original worker. This call
+        // already owns the correct bundle/profile; wake its listener before returning it.
+        await send('/config');
+        url.hostname = '127.0.0.1';
+        url.port = String(instance.port);
+        instance.playbackUntil = Math.max(instance.playbackUntil || 0, Date.now() + 10_000);
+        return { result: JSON.stringify({ url: url.href }) };
+    }
     let route, body;
     if ('pushSupport' in params) { route = '/support'; body = { clip: params.pushSupport, id: params.pushSupport }; }
     else if ('play' in params) { route = '/play'; body = pushPlayBody(params); startedPlaying(instance.context, body.flag, body.id, params); }
@@ -435,16 +539,17 @@ async function call(instance, params, signal, searchOperation) {
     // Sources address the bundle's own proxy by the device's network address, or by a port from before a relisten,
     // but the server is on loopback.
     const ports = instance.ports.join('|');
-    const local = address => address.replace(new RegExp(`http://\\d+\\.\\d+\\.\\d+\\.\\d+:(?:${ports})/`, 'g'), `http://127.0.0.1:${instance.port}/`);
+    let deviceAddresses;
+    const local = address => address.replace(new RegExp(`http://(\\d+\\.\\d+\\.\\d+\\.\\d+):(?:${ports})/`, 'g'), (original, host) => {
+        if (host !== '127.0.0.1' && host !== '0.0.0.0') {
+            deviceAddresses ??= new Set(Object.values(networkInterfaces()).flat().map(item => item?.address));
+            if (!deviceAddresses.has(host)) return original;
+        }
+        return `http://127.0.0.1:${instance.port}/`;
+    });
     const result = local(text), shown = loopbackPage(page && local(page));
     if (shown) instance.pageUntil = Date.now() + 120_000;
-    if (route === '/play') {
-        try {
-            const url = new URL(JSON.parse(result).url);
-            if (['127.0.0.1', 'localhost', '::1', '[::1]'].includes(url.hostname) && instance.ports.includes(Number(url.port)))
-                instance.playbackUntil = Date.now() + 120_000;
-        } catch {}
-    }
+    if (route === '/play' && usesBundlePlayback(result, instance.ports)) instance.playbackUntil = Date.now() + 120_000;
     return { result: shown ? withPage(result, shown) : result };
 }
 
@@ -480,7 +585,7 @@ async function sourcePlayback(address, pinned) {
 }
 
 const control = http.createServer(async (req, res) => {
-    if (req.url?.startsWith('/hls/') || req.url?.startsWith('/media-cache/') || req.url?.startsWith('/dash-cache/') || req.url?.startsWith('/playback/')) {
+    if (req.url?.startsWith('/telegram-media/') || req.url?.startsWith('/hls/') || req.url?.startsWith('/media-cache/') || req.url?.startsWith('/dash-cache/') || req.url?.startsWith('/playback/')) {
         try { await mediaServices.handle(req, res); }
         catch { if (!res.headersSent) res.writeHead(502); res.end(); }
         return;
@@ -498,9 +603,18 @@ const control = http.createServer(async (req, res) => {
             chunks.push(chunk);
         }
         const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (input.backupOperation === 'prepare') { reply(await prepareForBackupRestore(input.backupGeneration)); return; }
+        if (input.backupOperation === 'resume') { reply(await resumeAfterBackupRestore(input.backupGeneration)); return; }
         if (input.sourceOperation === 'wait' || input.sourceOperation === 'cancelAndWait') {
             reply(await sourceFence.wait(input.operationId, input.sourceOperation === 'cancelAndWait'));
             return;
+        }
+        if (backupSuspended) throw new Error('备份恢复期间暂停来源运行');
+        if (input.backupGeneration !== undefined) {
+            if (!backupGenerationInitialized && Number.isSafeInteger(input.backupGeneration)) {
+                backupGeneration = input.backupGeneration; backupGenerationInitialized = true;
+            }
+            if (input.backupGeneration !== backupGeneration) throw new Error('来源请求已被备份恢复取消');
         }
         if (typeof input.sourcePlayback === 'string') {
             reply(await sourcePlayback(input.sourcePlayback, input.pinned === true));
@@ -522,11 +636,35 @@ const control = http.createServer(async (req, res) => {
         try {
             lease = await bundlePool.acquire(key, evict => start(input, evict), controller.signal);
             const { instance } = lease;
+            if (params.catPrepareOnly === '1') {
+                controller.signal.throwIfAborted();
+                reply({ result: JSON.stringify({ ready: true }) });
+                return;
+            }
             await updateProxy(instance);
-            await instance.alive(shareAccounts(instance, input.cloudAccounts, input.profile)).catch(error => log('CATPAW_ACCOUNT', thrownText(error)));
+            const syncAccounts = () => shareAccounts(instance, input.cloudAccounts, input.profile, controller.signal)
+                .catch(error => { log('CATPAW_ACCOUNT', thrownText(error)); return false; });
+            const authorized = needsDriveAccounts(params);
+            if (authorized) await syncAccounts();
             if (instance.closed) throw instance.stopped();
             controller.signal.throwIfAborted();
-            reply(await call(instance, params, controller.signal, searchOperation));
+            const invoke = () => call(instance, params, controller.signal, searchOperation);
+            const browsing = !authorized && params.catPawOpen && !params.catDanmaku && !params.catDanmakuRoute
+                && !params.catConfig && input.cloudAccounts;
+            let result;
+            try {
+                result = await invoke();
+            } catch (error) {
+                if (!browsing || !accountChallenge(error.status, error.message) || !await syncAccounts()) throw error;
+                controller.signal.throwIfAborted();
+                reply(await invoke());
+                return;
+            }
+            if (browsing && browseChallenge(result.result) && await syncAccounts()) {
+                controller.signal.throwIfAborted();
+                result = await invoke();
+            }
+            reply(result);
         } finally {
             if (searchOperation && lease && !lease.instance.closed) await lease.instance.waitForSearchIdle(searchOperation);
             releaseSearch?.();

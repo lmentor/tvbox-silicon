@@ -1,10 +1,10 @@
 #!/bin/bash
-# Assemble build/ApplePython/<platform> for the iOS and tvOS apps (see README.md): BeeWare's
+# Assemble build/ApplePython/<platform> for the iOS and tvOS apps: BeeWare's
 # CPython (Python-Apple-support), a trimmed standard library, the libraries TVBox spiders import (pinned in
 # Runtime/PythonHost/requirements.txt, like the Mac's host; lxml and pycryptodome are compiled by
 # Scripts/build-apple-python-wheels.sh), and Runtime/PythonHost itself.
 # iOS and tvOS load binary modules only from frameworks, so each extension module becomes
-# Frameworks/<module>.framework with a .fwork file in its place, using the Apple platform layout.
+# Frameworks/<module>.framework with a .fwork file in its place, as Python's Apple testbed does.
 # The app targets embed the result with Scripts/embed-apple-python.sh.
 # Usage: Scripts/build-apple-python.sh [ios|ios-simulator|tvos|tvos-simulator]
 set -euo pipefail

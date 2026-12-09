@@ -127,6 +127,8 @@ import TVCore
             let length = min(settings.isLocal ? 12 : 20, max(0, session.duration - now))
             guard length >= 0.5 else { return }
             let headers = session.currentAudioSamplingHeaders
+            let disc = session.currentAudioSamplingDisc
+            let isHLS = session.currentAudioSamplingIsHLS
             // Track IDs are the actual stream indices of the input being sampled,
             // including a companion audio file with more than one language.
             let stream = Int32(current.audioID) ?? -1
@@ -137,7 +139,7 @@ import TVCore
                 } else { try await LocalMediaServiceSettings.apply() }
                 try self.check(ticket, current)
                 self.status = "正在采集音频"
-                let sample = try await NativeSubtitleAudio.sample(url: url, headers: headers, stream: stream, position: now, duration: length)
+                let sample = try await NativeSubtitleAudio.sample(url: url, headers: headers, stream: stream, position: now, duration: length, disc: disc, isHLS: isHLS)
                 try self.check(ticket, current)
                 let cues: [AISubtitleTimeline.Cue]
                 if settings.isLocal {

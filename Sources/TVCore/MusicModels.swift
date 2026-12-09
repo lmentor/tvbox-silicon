@@ -208,9 +208,10 @@ public struct MusicCandidate: Identifiable, Hashable, Codable, Sendable {
     /// Optional so older saved candidates still decode as the aggregate provider.
     public var sourceID: String?
     public var sourceName: String?
-    public init(platform: MusicPlatform, songID: String, provider: MusicProviderID, sourceID: String? = nil, sourceName: String? = nil) {
+    public var sourcePriority: Int?
+    public init(platform: MusicPlatform, songID: String, provider: MusicProviderID, sourceID: String? = nil, sourceName: String? = nil, sourcePriority: Int? = nil) {
         self.platform = platform; self.songID = songID; self.provider = provider
-        self.sourceID = sourceID; self.sourceName = sourceName
+        self.sourceID = sourceID; self.sourceName = sourceName; self.sourcePriority = sourcePriority
     }
     public var id: String { provider.rawValue + "|" + platform.rawValue + "|" + songID + (sourceID.map { "|" + $0 } ?? "") }
     /// "VKeys · QQ Music".

@@ -164,10 +164,13 @@ struct SettingsPage<Content: View>: View {
             TVSettingsSubpage(symbol: symbol, title: title, subtitle: subtitle) { content }
             #elseif os(iOS)
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) { content }
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    WithPerceptionTracking { content }
+                }
                     .frame(maxWidth: Layout.settingsWidth, alignment: .leading)
                     .padding(16)
                     .frame(maxWidth: .infinity)
+                    .localSettingsTouchResponse()
             }
             .scrollDismissesKeyboard(.interactively)
             .localGlassSettingsCanvas()
@@ -622,13 +625,13 @@ struct FormSettingsView: View {
                         Section {
                             if VideoEnhancement.canUpscale {
                                 Toggle(isOn: $upscalesVideo) {
-                                    FormLabel(symbol: "wand.and.sparkles", tint: .purple, title: L10n.text("Sharper Picture"), subtitle: upscaleNote)
+                                    FormLabel(symbol: "wand.and.sparkles", tint: .purple, title: VideoEnhancement.upscaleTitle, subtitle: upscaleNote)
                                 }
                                 .settingsSwitch()
                             }
                             if VideoEnhancement.canSmooth {
                                 Toggle(isOn: $smoothsVideo) {
-                                    FormLabel(symbol: "film.stack", tint: .indigo, title: L10n.text("Smooth Motion (60 fps)"), subtitle: smoothNote)
+                                    FormLabel(symbol: "film.stack", tint: .indigo, title: VideoEnhancement.smoothTitle, subtitle: smoothNote)
                                 }
                                 .settingsSwitch()
                             }
@@ -975,13 +978,13 @@ struct PlaybackSettingsView: View {
                     SettingsGroup(title: L10n.text("Picture"), footer: VideoEnhancement.note) {
                         if VideoEnhancement.canUpscale {
                             Toggle(isOn: $upscalesVideo) {
-                                FormLabel(symbol: "wand.and.sparkles", tint: .purple, title: L10n.text("Sharper Picture"))
+                                FormLabel(symbol: "wand.and.sparkles", tint: .purple, title: VideoEnhancement.upscaleTitle)
                             }
                             .settingsSwitch()
                         }
                         if VideoEnhancement.canSmooth {
                             Toggle(isOn: $smoothsVideo) {
-                                FormLabel(symbol: "film.stack", tint: .indigo, title: L10n.text("Smooth Motion (60 fps)"))
+                                FormLabel(symbol: "film.stack", tint: .indigo, title: VideoEnhancement.smoothTitle)
                             }
                             .settingsSwitch()
                         }
@@ -1732,8 +1735,8 @@ struct TVSettingsView: View {
                 }
                 if VideoEnhancement.canUpscale || VideoEnhancement.canSmooth {
                     TVSettingsSection(title: L10n.text("Picture"), footer: VideoEnhancement.note) {
-                        if VideoEnhancement.canUpscale { TVSettingsToggle(title: L10n.text("Sharper Picture"), isOn: $upscalesVideo) }
-                        if VideoEnhancement.canSmooth { TVSettingsToggle(title: L10n.text("Smooth Motion (60 fps)"), isOn: $smoothsVideo) }
+                        if VideoEnhancement.canUpscale { TVSettingsToggle(title: VideoEnhancement.upscaleTitle, isOn: $upscalesVideo) }
+                        if VideoEnhancement.canSmooth { TVSettingsToggle(title: VideoEnhancement.smoothTitle, isOn: $smoothsVideo) }
                     }
                 }
                 TVSettingsSection(title: L10n.text("Advanced"),

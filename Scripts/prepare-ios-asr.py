@@ -146,7 +146,12 @@ def main():
     run(['xcrun', 'libtool', '-static', '-o', combined, sherpa, ortlib, *sorted(objects.glob('*.o'))], work / 'libtool.log')
     if run(['lipo', '-archs', combined]) != 'arm64':
         raise RuntimeError('Combined ASR archive is not arm64')
-    # Check the bridge deployment metadata and required library symbols.
+    # Link a tiny iOS executable without signing/execution to expose unresolved native
+    # dependencies and ABI mismatches before the app's single IPA archive.
+    smoke = work / 'link-check.cpp'
+    smoke.write_text('#include "TVASR.h"\nint main() { TVASRConfiguration c{}; char *e=nullptr; auto t=tvasr_cancellation_create(); auto r=tvasr_create(&c,t,&e); tvasr_cancellation_cancel(t); tvasr_destroy(r); tvasr_error_destroy(e); tvasr_cancellation_destroy(t); return 0; }\n')
+    run(cxx + ['-I', str(VENDOR / 'include'), str(smoke), str(combined), '-framework', 'Accelerate',
+               '-framework', 'CoreML', '-framework', 'Foundation', '-o', str(work / 'link-check')], work / 'link-check.log')
     bridge_metadata = run(['xcrun', 'vtool', '-show-build', bridge])
     if not re.search(r'minos\s+16\.2\s*\n', bridge_metadata):
         raise RuntimeError('ASR bridge was not compiled for iOS 16.2')

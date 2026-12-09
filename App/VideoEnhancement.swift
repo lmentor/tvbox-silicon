@@ -6,8 +6,12 @@ import CoreVideo
 import VideoToolbox
 import Metal
 import TVCore
+#if os(iOS)
+import KSPlayer
+#endif
 
-/// Sharper and smoother video with Apple's own machine-learning frame processors (VideoToolbox, OS 26):
+/// iOS uses KSPlayer's native motion interpolation and FSRCNN upscaling on iOS 16.2+.
+/// Other platforms use Apple's machine-learning frame processors (VideoToolbox, OS 26):
 /// super resolution upscales a picture smaller than the screen, and frame interpolation lifts 24–30 fps
 /// to 60. AVPlayer still decodes and keeps time. Frames come out of an AVPlayerItemVideoOutput, go
 /// through the processors on a queue of their own, and are drawn by a sample-buffer layer above AVKit's
@@ -18,16 +22,43 @@ enum VideoEnhancement {
     static let upscaleKey = "videoUpscale"
     static let smoothKey = "videoSmoothMotion"
 
-    static var upscaleNote: String { L10n.text("Upscales video smaller than your screen with on-device machine learning.") }
-    static var smoothNote: String { L10n.text("Adds in-between frames so 24–30 fps video plays at 60 fps. Uses more battery, and films can look like TV soap operas.") }
+    static var upscaleTitle: String {
+        #if os(iOS)
+        "超分辨率（2 倍）"
+        #else
+        L10n.text("Sharper Picture")
+        #endif
+    }
+    static var smoothTitle: String {
+        #if os(iOS)
+        "补帧（最高 60 fps）"
+        #else
+        L10n.text("Smooth Motion (60 fps)")
+        #endif
+    }
+    static var upscaleNote: String {
+        #if os(iOS)
+        "放大并增强低清画面细节。适用于 640×360 以内、需要放大的 SDR 视频；高清、HDR 视频使用原画。"
+        #else
+        L10n.text("Upscales video smaller than your screen with on-device machine learning.")
+        #endif
+    }
+    static var smoothNote: String {
+        #if os(iOS)
+        "让低帧率视频更流畅，最高支持 1080p SDR 输入。两项增强都会增加耗电，处理过慢、设备发热、低电量或画中画时暂用原画。"
+        #else
+        L10n.text("Adds in-between frames so 24–30 fps video plays at 60 fps. Uses more battery, and films can look like TV soap operas.")
+        #endif
+    }
     /// Both notes, for a settings group that explains its switches underneath.
     static var note: String { [canUpscale ? upscaleNote : nil, canSmooth ? smoothNote : nil].compactMap { $0 }.joined(separator: " ") }
 
-    /// SDK 26 arrives with Swift 6.2. Older toolchains preserve AVKit playback
-    /// without referencing types absent from their SDK. The Simulator has no processors.
-    /// Whether this device can upscale: OS 26 on a real device.
+    /// iOS uses the native Metal backend. Other platforms require the OS 26
+    /// processors and Swift 6.2 SDK declarations; simulators omit enhancement.
     static let canUpscale: Bool = {
-        #if targetEnvironment(simulator) || !compiler(>=6.2)
+        #if os(iOS) && !targetEnvironment(simulator)
+        return KSNativeVideoEnhancementCapabilities.available
+        #elseif targetEnvironment(simulator) || !compiler(>=6.2)
         return false
         #else
         if #available(macOS 26, iOS 26, tvOS 26, *) { return VTLowLatencySuperResolutionScalerConfiguration.isSupported }
@@ -36,7 +67,9 @@ enum VideoEnhancement {
     }()
 
     static let canSmooth: Bool = {
-        #if targetEnvironment(simulator) || !compiler(>=6.2)
+        #if os(iOS) && !targetEnvironment(simulator)
+        return KSNativeVideoEnhancementCapabilities.available
+        #elseif targetEnvironment(simulator) || !compiler(>=6.2)
         return false
         #else
         if #available(macOS 26, iOS 26, tvOS 26, *) { return VTLowLatencyFrameInterpolationConfiguration.isSupported }
@@ -213,12 +246,7 @@ private protocol EnhancementEngine: AnyObject, Sendable {
         if let note { Diagnostics.shared.record(.info, "enhance", note) }
         if let format { self.format = format.format }
         defer { announceDisplay() }
-        #if DEBUG
-        let frame = layer.frame, host = layer.superlayer
-        self.summary = summary + " · layer \(Int(frame.width))x\(Int(frame.height)) hidden \(layer.isHidden) hosted \(host != nil) timebase \(layer.controlTimebase != nil) · grid \(options.outputRate) \(displayState) request \(displayRequest.map { "\($0.rate)" } ?? "none")"
-        #else
         self.summary = summary
-        #endif
         guard status != self.status else { return }
         self.status = status
         layer.isHidden = !status.active
@@ -428,7 +456,7 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
     private var presentTimer: DispatchSourceTimer?
     /// Keeps still parts of in-between frames (subtitles, logos, background) at the video's own sharpness.
     private var stillRegions: StillRegions?
-    /// Seconds spent per step since the item started.
+    /// Seconds spent per processing step since the item started.
     private var timing = (shrink: 0.0, interpolate: 0.0, compose: 0.0, scale: 0.0)
 
     init(renderer: AVSampleBufferVideoRenderer, report: @escaping @Sendable (VideoEnhancementStatus, String, String?, VideoFormatBox?) -> Void) {
@@ -878,19 +906,7 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
 
     /// What the layer itself reports: its status, the frame it shows now, and its clock against the item's.
     private var rendererState: String {
-        #if !DEBUG
         return ""
-        #else
-        var text = " · renderer \(renderer.status.rawValue)"
-        if let error = renderer.error { text += " error \((error as NSError).code)" }
-        if let shown = renderer.displayedPixelBuffer() { text += " showing \(CVPixelBufferGetWidth(shown))x\(CVPixelBufferGetHeight(shown))" }
-        else { text += " showing nothing" }
-        if let timebase = renderer.timebase as CMTimebase?, let output {
-            let clock = CMTimebaseGetTime(timebase).seconds, item = output.itemTime(forHostTime: CACurrentMediaTime()).seconds
-            text += String(format: " clock %.2f item %.2f rate %.1f", clock, item, CMTimebaseGetRate(timebase))
-        }
-        return text
-        #endif
     }
 
     private var summary: String {

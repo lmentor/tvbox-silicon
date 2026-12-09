@@ -16,6 +16,8 @@ import TVCore
     private(set) var preparingRepositories: Set<String> = []
     private(set) var favorites: [MangaLibrary.Favorite] = MangaLibrary.load("favorites.json", as: [MangaLibrary.Favorite].self) ?? []
     private(set) var history: [MangaLibrary.Progress] = MangaLibrary.load("history.json", as: [MangaLibrary.Progress].self) ?? []
+    private(set) var migrationGeneration = UUID()
+    private(set) var migrating = false
     /// Shown on the page that started it: a message from a source (UI.showMessage).
     var notice: String?
     /// Until when a site makes requests wait (拷贝漫画's "too many requests").
@@ -69,6 +71,29 @@ import TVCore
         if selectedSource == nil || !sources.contains(where: { $0.key == selectedSource }) { selectedSource = sources.first?.key }
     }
 
+    func prepareForBackupMigration() {
+        migrating = true
+        migrationGeneration = UUID()
+    }
+    func accepts(_ generation: UUID) -> Bool { !migrating && migrationGeneration == generation }
+
+    /// Source indexes have already been reloaded. Restore the retained shelf
+    /// and reader choices without refreshing repositories or executing scripts.
+    func reloadAfterBackup() {
+        favorites = MangaLibrary.load("favorites.json", as: [MangaLibrary.Favorite].self) ?? []
+        history = MangaLibrary.load("history.json", as: [MangaLibrary.Progress].self) ?? []
+        modes = UserDefaults.standard.dictionary(forKey: "manga.readerModes") as? [String: String] ?? [:]
+        selectedSource = UserDefaults.standard.string(forKey: "manga.source")
+        #if os(tvOS)
+        readerMode = MangaReaderMode(rawValue: UserDefaults.standard.string(forKey: "manga.readerMode") ?? "") ?? .rightToLeft
+        #else
+        readerMode = MangaReaderMode(rawValue: UserDefaults.standard.string(forKey: "manga.readerMode") ?? "") ?? .vertical
+        #endif
+        preparingRepositories.removeAll(); notice = nil; throttledUntil = nil
+        reloadSources()
+        migrating = false
+    }
+
     func name(of key: String) -> String { sources.first { $0.key == key }?.name ?? key }
 
     /// Preserve repository order and list each source once when lists overlap.
@@ -88,6 +113,7 @@ import TVCore
 
     func progress(_ comic: MangaComic) -> MangaLibrary.Progress? { history.first { $0.id == comic.identity } }
     func record(_ progress: MangaLibrary.Progress) {
+        guard !migrating else { return }
         history.removeAll { $0.id == progress.id }
         history.insert(progress, at: 0)
         if history.count > 300 { history.removeLast(history.count - 300) }
@@ -129,6 +155,10 @@ import TVCore
         let entries = try await MangaSources.shared.importRepository(url)
         return entries.count
     }
+    func importRepositoryFile(_ data: Data, filename: String, origin: URL?) async throws -> URL {
+        defer { reloadSources() }
+        return try await MangaSources.shared.importRepositoryFile(data, filename: filename, origin: origin)
+    }
     func refreshRepository(_ url: URL) async throws {
         preparingRepositories.insert(url.absoluteString)
         defer { preparingRepositories.remove(url.absoluteString); reloadSources() }
@@ -153,14 +183,7 @@ import TVCore
     func move(_ offsets: IndexSet, _ destination: Int) { MangaSources.shared.move(fromOffsets: offsets, toOffset: destination); reloadSources() }
 }
 
-enum MangaReaderMode: String, CaseIterable, Identifiable {
-    /// Pages one under another, scrolled continuously (webtoons, and most Chinese comics).
-    case vertical
-    /// One page at a time, turned to the right (Western comics, manhua).
-    case leftToRight
-    /// One page at a time, turned to the left (Japanese manga).
-    case rightToLeft
-    var id: String { rawValue }
+extension MangaReaderMode {
     var title: String {
         switch self {
         case .vertical: L10n.text("Vertical Scroll")
@@ -175,17 +198,50 @@ enum MangaReaderMode: String, CaseIterable, Identifiable {
         case .rightToLeft: "arrow.left.to.line.compact"
         }
     }
-    var paged: Bool { self != .vertical }
 }
 
 /// Covers from a source, requested as the source asks (MangaImages), decoded once and kept in memory.
 @MainActor final class MangaCoverCache {
     static let shared = MangaCoverCache()
-    private let cache = NSCache<NSString, CGImageBox>()
-    final class CGImageBox { let image: CGImage; init(_ image: CGImage) { self.image = image } }
-    init() { cache.countLimit = 300; cache.totalCostLimit = 80 << 20 }
-    func image(_ key: String) -> CGImage? { cache.object(forKey: key as NSString)?.image }
-    func store(_ image: CGImage, _ key: String) { cache.setObject(CGImageBox(image), forKey: key as NSString, cost: image.bytesPerRow * image.height) }
+    private struct Entry { let image: CGImage; let cost: Int; var access: UInt64 }
+    private var entries: [String: Entry] = [:]
+    private var bytes = 0
+    private var access: UInt64 = 0
+    #if canImport(UIKit)
+    private final class WarningObserver: @unchecked Sendable {
+        let token: NSObjectProtocol
+        init(_ token: NSObjectProtocol) { self.token = token }
+        deinit { NotificationCenter.default.removeObserver(token) }
+    }
+    private var memoryWarning: WarningObserver?
+    init() {
+        memoryWarning = WarningObserver(NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.removeAll() }
+        })
+    }
+    #endif
+    func image(_ key: String) -> CGImage? {
+        guard var entry = entries[key] else { return nil }
+        access &+= 1; entry.access = access; entries[key] = entry
+        return entry.image
+    }
+    func store(_ image: CGImage, _ key: String) {
+        remove(key)
+        let cost = image.bytesPerRow * image.height + key.utf8.count
+        guard cost <= 80 << 20 else { return }
+        while entries.count >= 300 || bytes > (80 << 20) - cost {
+            guard let oldest = entries.min(by: { $0.value.access < $1.value.access })?.key else { break }
+            remove(oldest)
+        }
+        access &+= 1; entries[key] = Entry(image: image, cost: cost, access: access); bytes += cost
+    }
+    func releaseSearchThumbnails() {
+        for key in entries.keys.filter({ $0.hasSuffix("\nsearch-360") }) { remove(key) }
+    }
+    func removeAll() { entries = [:]; bytes = 0 }
+    private func remove(_ key: String) { if let old = entries.removeValue(forKey: key) { bytes -= old.cost } }
 }
 
 struct MangaCover: View {
@@ -487,13 +543,14 @@ struct MangaComicGrid: View {
     }
 
     private func reset() async {
+        guard !Task.isCancelled else { return }
         requestID = UUID()
         comics = []; next = nil; finished = false; failure = nil; loading = false
         await more()
     }
 
     private func more() async {
-        guard !loading, !finished else { return }
+        guard !Task.isCancelled, !loading, !finished else { return }
         let request = requestID, selection = id
         loading = true; failure = nil
         defer { if requestID == request, id == selection { loading = false } }
@@ -509,7 +566,7 @@ struct MangaComicGrid: View {
             finished = page.next == nil || fresh.isEmpty
         } catch is CancellationError {
         } catch {
-            if requestID == request, id == selection { failure = error.mangaMessage }
+            if !Task.isCancelled, requestID == request, id == selection { failure = error.mangaMessage }
         }
     }
 }

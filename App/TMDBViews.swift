@@ -21,11 +21,35 @@ import TVCore
     private var revision = UUID()
     private var selectedWork: (TMDBMatch.MediaType, Int, Int?)?
     private var didPrepare = false
+    private var storeRevision: UUID?
     private let store: TMDBMatchStore
     private let session: URLSession
+    @PerceptionIgnored private var restoreObservation: RestoreObservation?
+
+    private final class RestoreObservation: @unchecked Sendable {
+        let token: NSObjectProtocol
+        init(_ token: NSObjectProtocol) { self.token = token }
+        deinit { NotificationCenter.default.removeObserver(token) }
+    }
 
     init(store: TMDBMatchStore = .shared, session: URLSession = .shared) {
         self.store = store; self.session = session
+        restoreObservation = RestoreObservation(NotificationCenter.default.addObserver(forName: TMDBMatchStore.restored,
+            object: nil, queue: .main) { [weak self] note in
+            guard let restored = note.object as? TMDBMatchStore else { return }
+            MainActor.assumeIsolated {
+                guard let self, restored === self.store else { return }
+                self.resetAfterBackup()
+            }
+        })
+    }
+
+    /// A restored map/settings change invalidates retained pages, but performs
+    /// no lookup until the page next requests its metadata.
+    private func resetAfterBackup() {
+        revision = UUID(); key = nil; storeRevision = nil; didPrepare = false
+        details = nil; answer = nil; request = nil; selectedWork = nil
+        chosen = false; phase = .idle; step = .starting
     }
 
     var numbering: TMDBMatch.Numbering { answer?.match?.numbering ?? answer?.numbering ?? .season }
@@ -40,7 +64,9 @@ import TVCore
 
     /// What this device knows for the video: the viewer's pick, else a recent answer.
     func prepare(key: String) async -> Bool {
-        guard !Task.isCancelled else { return true }
+        guard !Task.isCancelled, let storeRevision = await store.operationRevision() else { return true }
+        if self.storeRevision != storeRevision { resetAfterBackup() }
+        self.storeRevision = storeRevision
         if self.key == key, didPrepare {
             guard phase == .idle || phase == .failed else { return true }
             if chosen, let (type, id, season) = selectedWork {
@@ -58,7 +84,7 @@ import TVCore
         chosen = false
         selectedWork = nil
         if let choice = await store.choice(for: key) {
-            guard self.key == key, self.revision == revision, !Task.isCancelled else { return true }
+            guard await store.isCurrent(storeRevision), self.key == key, self.revision == revision, !Task.isCancelled else { return true }
             didPrepare = true
             chosen = true
             switch choice {
@@ -67,16 +93,16 @@ import TVCore
             }
             return true
         }
-        guard self.key == key, self.revision == revision, !Task.isCancelled else { return true }
+        guard await store.isCurrent(storeRevision), self.key == key, self.revision == revision, !Task.isCancelled else { return true }
         if let answer = await store.answer(for: key) {
-            guard self.key == key, self.revision == revision, !Task.isCancelled else { return true }
+            guard await store.isCurrent(storeRevision), self.key == key, self.revision == revision, !Task.isCancelled else { return true }
             didPrepare = true
             show(answer)
             // Details saved before "you may like" was added lack it; a movie fetches its details again just for that.
             if let match = answer.match, match.mediaType == .tv || answer.details?.recommendations == nil { refreshDetails(match, key: key) }
             return true
         }
-        guard self.key == key, self.revision == revision, !Task.isCancelled else { return true }
+        guard await store.isCurrent(storeRevision), self.key == key, self.revision == revision, !Task.isCancelled else { return true }
         didPrepare = true
         return false
     }
@@ -85,12 +111,14 @@ import TVCore
     /// fetched again behind it, so the new episodes line up too. A movie's don't change; one is fetched again only when
     /// its saved details have no "you may like".
     private func refreshDetails(_ match: TMDBMatch.Match, key: String) {
+        guard let storeRevision else { return }
         let revision = revision
         Task {
-            guard let fresh = try? await TMDBMatch.details(match.mediaType, id: match.id, season: match.season, session: session),
+            guard await store.isCurrent(storeRevision),
+                  let fresh = try? await TMDBMatch.details(match.mediaType, id: match.id, season: match.season, session: session),
                   self.key == key, self.revision == revision, !chosen, fresh != details else { return }
-            let answer = await store.update(fresh, for: key)
-            guard self.key == key, self.revision == revision, !chosen else { return }
+            let answer = await store.update(fresh, for: key, revision: storeRevision)
+            guard await store.isCurrent(storeRevision), self.key == key, self.revision == revision, !chosen else { return }
             withAnimation(.appSmooth(duration: 0.35)) {
                 details = fresh
                 if let answer { self.answer = answer }
@@ -106,7 +134,8 @@ import TVCore
             self.request = request
             guard !prepared, phase == .idle || phase == .failed else { return }
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, let storeRevision = await store.operationRevision() else { return }
+        self.storeRevision = storeRevision
         self.request = request
         self.key = key
         revision = UUID()
@@ -121,8 +150,8 @@ import TVCore
             }
             guard self.revision == revision else { return }
             try Task.checkCancellation()
-            await store.save(answer, for: key)
-            guard self.revision == revision else { return }
+            guard await store.save(answer, for: key, revision: storeRevision),
+                  await store.isCurrent(storeRevision), self.revision == revision else { return }
             try Task.checkCancellation()
             withAnimation(.appSmooth(duration: 0.35)) { show(answer) }
         } catch {
@@ -135,14 +164,16 @@ import TVCore
     }
 
     func choose(_ type: TMDBMatch.MediaType, id: Int, season: Int?) async {
-        guard let key else { return }
+        let pendingRevision = revision
+        guard let key, let storeRevision = await store.operationRevision(), revision == pendingRevision else { return }
+        self.storeRevision = storeRevision
         let season = type == .tv ? season ?? answer?.season ?? 1 : nil
         chosen = true
         revision = UUID()
         let revision = revision
         selectedWork = (type, id, season)
-        await store.choose(.work(type, id, season: season), for: key)
-        guard self.revision == revision else { return }
+        guard await store.choose(.work(type, id, season: season), for: key, revision: storeRevision),
+              await store.isCurrent(storeRevision), self.revision == revision else { return }
         if let request { Task.detached { await TMDBMatch.link(request, to: type, id: id, season: season) } }
         await load(type, id: id, season: season)
     }
@@ -166,17 +197,19 @@ import TVCore
 
     /// "None of These": the page goes back to the source's own details, and stays so for this video.
     func reject() async {
-        guard let key else { return }
+        let pendingRevision = revision
+        guard let key, let storeRevision = await store.operationRevision(), revision == pendingRevision else { return }
         chosen = true
         revision = UUID()
         let revision = revision
         selectedWork = nil
-        await store.choose(TMDBMatchStore.Choice.none, for: key)
-        guard self.revision == revision else { return }
+        guard await store.choose(TMDBMatchStore.Choice.none, for: key, revision: storeRevision),
+              await store.isCurrent(storeRevision), self.revision == revision else { return }
         withAnimation(.appSmooth(duration: 0.3)) { details = nil; phase = .notFound }
     }
 
     private func load(_ type: TMDBMatch.MediaType, id: Int, season: Int?) async {
+        guard let storeRevision = await store.operationRevision() else { return }
         if details?.mediaType != type || details?.id != id || (type == .tv && details?.season?.number != season) {
             // A failed request for a different work must not keep the former work's artwork or episode mapping.
             details = nil
@@ -188,7 +221,7 @@ import TVCore
         phase = .looking; step = .loading
         do {
             let value = try await TMDBMatch.details(type, id: id, season: season, session: session)
-            guard self.revision == revision else { return }
+            guard await store.isCurrent(storeRevision), self.revision == revision else { return }
             try Task.checkCancellation()
             withAnimation(.appSmooth(duration: 0.35)) { details = value; phase = .matched }
         } catch {
@@ -394,6 +427,8 @@ extension View {
         #if os(tvOS)
         // The cards' focus plate: borderless only grew the focused tile a little, too little to see which one it was.
         cardButton()
+        #elseif os(iOS)
+        buttonStyle(LiftButtonStyle())
         #else
         buttonStyle(.plain)
         #endif

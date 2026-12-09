@@ -145,9 +145,15 @@ public struct Video: Identifiable, Hashable, Sendable, Codable {
         var transportHeaders: [String: String] = [:]
         var endpoint = address
         if let address, let pipe = address.lastIndex(of: "|") {
-            var parameters = URLComponents()
-            parameters.percentEncodedQuery = String(address[address.index(after: pipe)...])
-            transportHeaders = Dictionary((parameters.queryItems ?? []).compactMap { item in item.value.map { (item.name, $0) } }, uniquingKeysWith: { _, new in new })
+            // This is provider text, not a guaranteed percent-encoded query.
+            // URLComponents' setter traps on spaces, CJK or a malformed "%",
+            // which would terminate the whole search instead of rejecting a row.
+            for pair in address[address.index(after: pipe)...].split(separator: "&") {
+                let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard parts.count == 2 else { continue }
+                let name = String(parts[0]), value = String(parts[1])
+                transportHeaders[name.removingPercentEncoding ?? name] = value.removingPercentEncoding ?? value
+            }
             if !transportHeaders.isEmpty { endpoint = String(address[..<pipe]) }
         }
         let artwork = endpoint.flatMap { PosterResource(address: $0, origin: origin) }
@@ -292,7 +298,7 @@ public struct CatalogClient: Sendable {
     public private(set) var sniffRules: [SniffRule] = []
     public private(set) var sniffer: (any WebSniffing)?
     public private(set) var pushInput: String?
-    private var pushFlags: [String] = []
+    public private(set) var pushFlags: [String] = []
     /// Already resolved HTML-home episode results, scoped to that native playback session.
     private var localPlaybackPlans: [String: PlaybackPlan]?
     private var localPlaybackResolver: (@Sendable (Episode) async throws -> PlaybackPlan)?
@@ -307,6 +313,35 @@ public struct CatalogClient: Sendable {
     }
     public func withPushInput(_ input: String, flags: [String] = []) -> CatalogClient {
         var client = self; client.pushInput = input; client.pushFlags = flags; return client
+    }
+    /// The versioned Node bundle keeps its 115 sign-in in its profile database. Observe
+    /// writes/replacements without reading its credentials or persisting a fingerprint.
+    public var pushHistoryProfileRevision: Int? {
+        #if os(iOS)
+        guard let bundle = URL(string: site.api), bundle.scheme == "https",
+              let profile = LocalSourceLibrary.profileIdentity(at: bundle) else { return nil }
+        return Self.pushProfileRevision(at: EmbeddedNodeHost.storageRoot.appendingPathComponent("Profiles/" + profile))
+        #else
+        return nil
+        #endif
+    }
+    static func pushProfileRevision(at directory: URL) -> Int? {
+        let manager = FileManager.default
+        guard let names = try? manager.contentsOfDirectory(atPath: directory.path) else { return nil }
+        let databases = names.filter { $0.hasSuffix(".db.json") }.sorted()
+        guard !databases.isEmpty else { return nil }
+        var hasher = Hasher()
+        for name in databases {
+            guard let attributes = try? manager.attributesOfItem(atPath: directory.appendingPathComponent(name).path),
+                  attributes[.type] as? FileAttributeType == .typeRegular,
+                  let modified = attributes[.modificationDate] as? Date, let size = attributes[.size] as? NSNumber,
+                  let inode = attributes[.systemFileNumber] as? NSNumber else { return nil }
+            hasher.combine(name)
+            hasher.combine(modified)
+            hasher.combine(size.uint64Value)
+            hasher.combine(inode.uint64Value)
+        }
+        return hasher.finalize()
     }
     public func withLocalPlaybackPlans(_ plans: [String: PlaybackPlan], resolver: (@Sendable (Episode) async throws -> PlaybackPlan)? = nil) -> CatalogClient {
         var client = self; client.localPlaybackPlans = plans; client.localPlaybackResolver = resolver; return client
@@ -361,6 +396,7 @@ public struct CatalogClient: Sendable {
     private func perform(_ params: [String: String]) async throws -> [String: JSONValue] {
         if let iptvHTTP { return try await iptvHTTP.send(params, client: self) }
         if site.isCloudFiles { return try await CloudFilesSource.request(site, params: params) }
+        if site.isTelegram { return try await TelegramSource.request(site, params: params, http: http) }
         // Yingxia's own sources run in-process on every platform, the Mac's included.
         if site.runsInProcess {
             return try await ScriptRuntime.shared.request(site: site, scriptURL: site.scriptURL(origin: origin), params: params, http: http, origin: origin)
@@ -628,7 +664,8 @@ public struct CatalogClient: Sendable {
     public func preparePlayback(_ episode: Episode, forDownload: Bool = false) async throws -> PlaybackPlan {
         let owner = forDownload ? nil : CatPawDanmaku.reserve(self, episode: episode)
         do {
-            let plan = try await preparePlayback(episode, forDownload: forDownload, danmakuOwner: owner)
+            var plan = try await preparePlayback(episode, forDownload: forDownload, danmakuOwner: owner)
+            plan.sourceEpisode = episode
             try Task.checkCancellation()
             guard let owner else { return plan }
             let choices = try plan.choices.map { choice -> PlaybackChoice in
@@ -640,9 +677,11 @@ public struct CatalogClient: Sendable {
                 choice.playback = descriptor
                 return choice
             }
-            return PlaybackPlan(choices: choices, headers: plan.headers, group: plan.group,
+            var ownedPlan = PlaybackPlan(choices: choices, headers: plan.headers, group: plan.group,
                                 requiresWebDetection: plan.requiresWebDetection, click: plan.click,
                                 webPlayURL: plan.webPlayURL, subtitles: plan.subtitles)
+            ownedPlan.sourceEpisode = episode
+            return ownedPlan
         } catch {
             if let owner { CatPawDanmaku.discardPrepared(owner) }
             throw error
@@ -695,14 +734,20 @@ public struct CatalogClient: Sendable {
             else if let text = result["header"]?.string, let data = text.data(using: .utf8),
                     let fields = try? JSONDecoder().decode([String: String].self, from: data) { headers.merge(fields) { _, new in new } }
             if let ua = result["UA"]?.string ?? result["ua"]?.string, !ua.isEmpty { headers["User-Agent"] = ua }
-            let prefix = result["playUrl"]?.string ?? ""
+            let sourceMedia = PlaybackNormalization.mediaValue(result)
+            let playURL = result["playUrl"]?.string ?? ""
+            let prefix = sourceMedia?.string == playURL ? "" : playURL
+            var dash = result["dash"]?.object
+            #if os(iOS)
+            if !site.isBuiltIn || sourceMedia != nil || !prefix.isEmpty { dash = nil }
+            #endif
             let click = Self.playbackClick(site: site, result: result)
             if prefix.hasPrefix("json:") || prefix.hasPrefix("parse:") {
-                let choices = PlaybackChoice.parse(result["url"], prefix: "", fallbackName: episode.name)
+                let choices = PlaybackChoice.parse(sourceMedia, prefix: "", fallbackName: episode.name)
                 guard !choices.isEmpty else { throw TVError.unsupported(L10n.text("The API did not return a single playback URL.")) }
                 return PlaybackPlan(choices: choices, headers: headers, group: episode.flag, requiresWebDetection: true, click: click, webPlayURL: prefix)
             }
-            var choices = PlaybackChoice.parse(result["url"], prefix: prefix, fallbackName: episode.name)
+            var choices = PlaybackChoice.parse(sourceMedia, prefix: prefix, fallbackName: episode.name)
             // The portable desktop normalizer accepts wrapped answers, one-element arrays,
             // quality objects and separate companion audio, preserving opaque signed URLs.
             let requestValue: [String: JSONValue] = ["sourceId": .string(origin.absoluteString), "siteKey": .string(site.sourceKey),
@@ -710,12 +755,13 @@ public struct CatalogClient: Sendable {
                 "siteAPI": .string(site.raw["catPawOpen"]?.string ?? site.api),
                 "isLive": .bool(PlaybackSourceContext.isLive(route: site.raw["catPawOpen"]?.string ?? site.api,
                     fields: site.raw, group: episode.flag))]
-            if prefix.isEmpty {
+            if prefix.isEmpty, dash == nil {
                 choices = try await PlaybackNormalization.choices(result: rawResult, request: requestValue, headers: headers,
                     baseURL: URL(string: site.api, relativeTo: origin)?.absoluteURL ?? origin, name: episode.name)
             }
-            guard !choices.isEmpty else { throw TVError.unsupported(L10n.text("The API did not return a single playback URL.")) }
+            guard !choices.isEmpty || dash != nil else { throw TVError.unsupported(L10n.text("The API did not return a single playback URL.")) }
             let duration = result["duration"]?.double.flatMap { $0 > 0 ? $0 : nil }
+            let subtitles = ExternalSubtitle.parse(result["subs"], owner: .init(site: site, origin: origin))
             let danmaku = result["danmaku"]?.string
             let mediaDanmaku = MediaDanmakuDescriptor(result: result, baseURL: site.api, headers: headers)
             if let mediaDanmaku {
@@ -724,14 +770,14 @@ public struct CatalogClient: Sendable {
                 }
             }
             // Separate video and audio files (DASH), which the app describes as HLS for the player.
-            if let dash = result["dash"]?.object {
+            if let dash {
                 do {
                     guard let master = try await DashStreams.stream(dash, headers: headers, danmaku: danmaku, session: http.session) else {
                         throw TVError.unsupported(L10n.text("The API did not return a single playback URL."))
                     }
                     if let mediaDanmaku { MediaDanmakuRegistry.register(mediaDanmaku, for: master) }
                     return PlaybackPlan(choices: [PlaybackChoice(id: 0, name: episode.name, address: master.absoluteString)], headers: headers,
-                                        group: episode.flag, requiresWebDetection: false, subtitles: ExternalSubtitle.parse(result["subs"]))
+                                        group: episode.flag, requiresWebDetection: false, subtitles: subtitles)
                 } catch {
                     if error is CancellationError || Task.isCancelled { throw CancellationError() }
                     throw error
@@ -760,7 +806,7 @@ public struct CatalogClient: Sendable {
             }
             return PlaybackPlan(choices: choices, headers: headers, group: episode.flag,
                                 requiresWebDetection: (result["parse"]?.int ?? 0) != 0 || (result["jx"]?.int ?? 0) != 0 || !prefix.isEmpty, click: click, webPlayURL: "",
-                                subtitles: ExternalSubtitle.parse(result["subs"]))
+                                subtitles: subtitles)
         }
         if let reading = ReadingMedia.normalize(.string(episode.address), baseURL: origin, headers: headers) {
             if forDownload { throw TVError.unsupported("图集和漫画请在阅读器中打开，不能作为视频下载。") }
@@ -801,22 +847,27 @@ public struct CatalogClient: Sendable {
             var descriptor = channel.playback ?? PlaybackDescriptor(format: channel.url.pathExtension)
             descriptor.isLive = true; channel.playback = descriptor
         }
-        PlaybackQualityRegistry.register(channel.url, client: self, plan: plan, selected: choice.id)
+        PlaybackQualityRegistry.register(channel.url, client: self, plan: plan, selected: choice.id,
+            isLive: channel.playback?.isLive == true || MediaDanmakuRegistry.descriptor(for: channel.url)?.live != nil)
         return channel
     }
 
     private func resolveSelectedPlayback(_ plan: PlaybackPlan, choice: PlaybackChoice) async throws -> Channel {
+        #if os(iOS)
+        if !plan.requiresWebDetection, let url = try? MediaAddress.resolve(choice.address),
+           ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+            let descriptor = choice.playback ?? (DashManifest.recognizes(url) ? PlaybackDescriptor(format: "mpd") : nil)
+            return Channel(name: choice.name, group: plan.group, url: url, headers: plan.headers,
+                           subtitles: plan.subtitles, playback: descriptor)
+        }
+        let direct = !plan.requiresWebDetection
+        #else
         if let url = URL(string: choice.address), DashManifest.recognizes(url) {
-            #if os(iOS)
-            // KSPlayer's FFmpeg demuxer reads ordinary DASH directly, including
-            // SegmentTemplate/SegmentList manifests the AVPlayer bridge cannot represent.
-            return Channel(name: choice.name, group: plan.group, url: url, headers: plan.headers, subtitles: plan.subtitles,
-                           playback: choice.playback ?? PlaybackDescriptor(format: "mpd"))
-            #else
             let address = try await DashManifest.stream(url, name: choice.name, headers: plan.headers, session: http.session)
             return Channel(name: choice.name, group: plan.group, url: address, headers: plan.headers, subtitles: plan.subtitles)
-            #endif
         }
+        let direct = !plan.requiresWebDetection || Self.isDirectMedia(choice.address)
+        #endif
         // Addresses the app made itself from the play result: a keyed MP4 or DASH described as HLS.
         if let url = URL(string: choice.address), url.scheme == HongguoStreams.scheme || url.scheme == DashStreams.scheme {
             return Channel(name: choice.name, group: plan.group, url: url, headers: url.scheme == DashStreams.scheme ? plan.headers : [:])
@@ -825,7 +876,7 @@ public struct CatalogClient: Sendable {
         if site.isCloudFiles, let url = URL(string: choice.address), url.scheme == CloudStreams.scheme {
             return Channel(name: choice.name, group: plan.group, url: url, headers: [:])
         }
-        if !plan.requiresWebDetection || Self.isDirectMedia(choice.address) {
+        if direct {
             return try await playResolved(plan, choice: choice)
         }
         let playURL = plan.webPlayURL
@@ -950,8 +1001,7 @@ public struct CatalogClient: Sendable {
     }
     static func providerError(_ result: [String: JSONValue]) -> String? {
         // Providers often supply the useful login/authorization reason beside an empty URL.
-        guard result["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
-              result["url"]?.array?.isEmpty != false else { return nil }
+        guard PlaybackNormalization.mediaValue(result) == nil else { return nil }
         for key in ["errMsg", "error", "msg", "message"] {
             if let message = result[key]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty { return message }
         }

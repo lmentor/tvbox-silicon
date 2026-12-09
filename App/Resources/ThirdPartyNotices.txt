@@ -1,5 +1,21 @@
 Yingxia — Third-party notices
 
+Embedded Telegram protocol client
+teleproto 1.232.0 — https://github.com/sanyok12345/teleproto — MIT.
+Copyright (c) 2019 GramJS; Copyright (c) 2025-present sanyok12345.
+cifrante 0.6.0 — MIT; Copyright (c) 2026 sanyok12345.
+The bundled Node 24 implementation uses Node crypto and JavaScript, without optional
+native cifrante addons. Exact npm versions, tarball integrity values, and all transitive
+copyright/license notices are included in NodeHost/vendor/telegram/provenance.json and
+NodeHost/vendor/telegram/LICENSES.txt. Build-only tools and native npm addons are not shipped.
+
+Legado reading rule compatibility
+Legado — https://github.com/gedoor/legado — GNU GPL version 3.
+The QuickJS rule-engine adaptation and XPath compatibility implementation are retained
+in Sources/TVCore/ScriptAssets/legado. The original GPL notices and local source are supplied.
+The novel page layout cites Readest (https://github.com/readest/readest) as a design reference.
+The reader implementation is the fixed GPL-3.0 Yingxia reference revision, adapted for iOS 16.2.
+
 iOS local playback engine
 KSPlayer — https://github.com/kingslay/KSPlayer
 Source revision be7f60d3b94a0941c643fe8699113cfce4f08e83; GNU GPL version 3.
@@ -10,14 +26,14 @@ information are supplied in Vendor/KSPlayer and Vendor/FFmpegKit.
 iOS disc reader
 libbluray 1.3.4 and bundled libudfread — https://www.videolan.org/developers/libbluray.html
 GNU LGPL version 2.1 or later. This local build excludes Java/JVM execution.
-The pinned source URL/hash, local no-Java adaptations and license are preserved
-in Vendor/DiscNative and Scripts/build-ios-disc.sh; archives are prepared locally.
+The corresponding source archive, local no-Java adaptations and license are preserved
+in Vendor/DiscNative and Scripts/build-ios-disc.sh.
 
 AV3A local audio decoder
 Dreamello/av3a reference source revision b44b5321862385a06ad6c427de5791e18f16c16b.
 Copyright Huawei Technologies Co., Ltd. 2023; UHD World Association Code Sharing Policy.
-The policy, source inventory and local FFmpeg adapter are preserved in Vendor/AV3A.
-Reference source and its embedded model must be obtained separately under their terms. This is a local reference integration; public redistribution clearance
+The policy, reference notices, source inventory and local FFmpeg adapter are preserved
+in Vendor/AV3A. This is a local reference integration; public redistribution clearance
 has not been established. The combined FFmpeg build is marked nonfree.
 
 AVS2 and AVS3 local video decoders
@@ -27,8 +43,8 @@ uavs3d — https://github.com/uavs3/uavs3d
 Source revision 0e20d2c291853f196c68922a264bcd8471d75b68; BSD 3-Clause.
 Copyright Peking University Shenzhen Graduate School, Peng Cheng Laboratory,
 and Guangdong Bohua UHD Innovation Corporation, 2018–2022.
-Fixed source URLs/hashes, davs2 patches and license texts are retained
-in Vendor/AVSNative; upstream archives are prepared locally. The app carries davs2-GPL-2.0-or-later.txt and
+Fixed source archives, davs2 patches, source hashes and license texts are retained
+in Vendor/AVSNative. The app carries davs2-GPL-2.0-or-later.txt and
 uavs3d-BSD-3-Clause.txt in its runtime licenses. Combined FFmpeg enables GPL and
 retains the existing AV3A nonfree policy; this local build does not clear public redistribution.
 
@@ -805,3 +821,16 @@ Apache License 2.0. Runtime dependency of sardine-android.
 Exact source revisions, source URLs, build inputs and platform modifications
 are recorded in Scripts/build-apple-*.sh and Runtime/AppleRuntime/patches.
 These notices do not replace the accompanying upstream licence texts.
+
+libass subtitle rendering (iOS local edition)
+libass 0.17.5, FreeType 2.15.0, HarfBuzz 15.1.0 and FriBidi 1.0.18.
+Complete license texts are included in LibASS-Licenses.txt. Exact source revisions
+and source archive checksums are recorded in Vendor/LibASS/dependencies.json.
+The iOS build disables FreeType HVF and uses CoreText plus embedded fonts.
+
+FSRCNN x2 super-resolution model
+Copyright Saafke / FSRCNN_Tensorflow contributors. Licensed under Apache License 2.0.
+Complete license: FSRCNN-LICENSE.txt. The pretrained FSRCNN_x2.pb model was
+converted to Core ML, preserving learned parameters, from revision
+6a4812c4ef1c4f5947d79beafa32a05a6eb4a94d of
+https://github.com/Saafke/FSRCNN_Tensorflow .

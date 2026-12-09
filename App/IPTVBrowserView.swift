@@ -13,6 +13,8 @@ import TVCore
     }
 
     func didPlay(_ station: IPTVStation) {
+        // Also covers channel changes made inside the player while Home is covered.
+        UserDefaults.standard.set(station.id, forKey: "local.iptv.lastStation")
         guard recentIDs.first != station.id else { return }
         recentIDs.removeAll { $0 == station.id }
         recentIDs.insert(station.id, at: 0)
@@ -45,16 +47,19 @@ private enum IPTVBrowserSelection: Hashable {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage("local.iptv.lastSource") private var lastSource = ""
     @AppStorage("local.iptv.lastGroup") private var group = ""
+    @AppStorage("local.iptv.lastMode") private var lastMode = "source"
+    @AppStorage("local.iptv.lastStation") private var lastStation = ""
     @State private var selection: IPTVBrowserSelection?
     @State private var search = ""
     @State private var choosingSource = false
+    @State private var revealRevision = UUID()
     private let library = IPTVLibrary.shared
     private let history = IPTVUserStations.shared
 
     var body: some View {
         WithPerceptionTracking {
             let records = library.records.filter(\.enabled)
-            let requested = selection ?? .source(lastSource)
+            let requested = selection ?? (lastMode == "favorites" ? .favorites : lastMode == "recent" ? .recent : .source(lastSource))
             let record = records.first(where: { $0.id == sourceID(requested) }) ?? records.first
             let chosen = isSource(requested) ? record.map { IPTVBrowserSelection.source($0.id) } ?? requested : requested
             let allStations = records.flatMap(\.stations)
@@ -146,7 +151,17 @@ private enum IPTVBrowserSelection: Hashable {
             .navigationTitle("直播")
             .searchable(text: $search, prompt: "搜索台名、台号或分组")
             .screenBackdrop()
+            .onAppear { revealRevision = UUID() }
+            .appOnChange(of: store.playing == nil) { wasClosed, closed in
+                guard closed, !wasClosed else { return }
+                revealRevision = UUID()
+            }
             .task(id: records.map { $0.lastUpdated }) { store.favorites.migrateIPTVStations(allStations) }
+            .task(id: records.map(\.id)) {
+                do { try await library.refreshMissingAfterBackup() }
+                catch is CancellationError {}
+                catch { store.error = error.localizedDescription }
+            }
             .sheet(isPresented: $choosingSource) {
                 IPTVSourceSelectionSheet(records: records, selected: chosen) { value in
                     select(value)
@@ -175,9 +190,12 @@ private enum IPTVBrowserSelection: Hashable {
 
     private func select(_ value: IPTVBrowserSelection) {
         selection = value
+        lastMode = value == .favorites ? "favorites" : value == .recent ? "recent" : "source"
         if let id = sourceID(value) { lastSource = id }
         group = ""
         search = ""
+        lastStation = ""
+        revealRevision = UUID()
     }
 
     private func stations(_ value: IPTVBrowserSelection, record: IPTVRecord?, group: String,
@@ -215,31 +233,40 @@ private enum IPTVBrowserSelection: Hashable {
         let owners = Dictionary(records.flatMap { source in source.stations.map { ($0.id, source.id) } },
                                 uniquingKeysWith: { first, _ in first })
         let sources = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 8) {
-                if let source = platformRecord {
-                    ForEach(source.platforms) { platform in
-                        RouteLink { IPTVPlatformView(sourceID: source.id, platform: platform) } label: {
-                            Label(platform.name, systemImage: "dot.radiowaves.left.and.right")
-                                .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading).padding(.horizontal).contentPanel()
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if let source = platformRecord {
+                        ForEach(source.platforms) { platform in
+                            RouteLink { IPTVPlatformView(sourceID: source.id, platform: platform) } label: {
+                                Label(platform.name, systemImage: "dot.radiowaves.left.and.right")
+                                    .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading).padding(.horizontal).contentPanel()
+                            }
                         }
                     }
-                }
-                let extras = chosen == .favorites && query.isEmpty ? otherFavorites : []
-                ForEach(extras) { channel in WithPerceptionTracking { savedRow(channel, records: records) } }
-                if displayed.isEmpty && platformRecord?.platforms.isEmpty != false && extras.isEmpty {
-                    Text(searchable ? "没有匹配的频道" : "暂无频道").foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity).padding(.vertical, 40)
-                }
-                ForEach(displayed) { station in
-                    WithPerceptionTracking {
-                        let owner = owners[station.id].flatMap { sources[$0] }
-                        stationRow(station, owner: owner, showSource: searchable || !isSource(chosen)) {
-                            store.playIPTV(station, lineup: searchable ? owner?.stations ?? [station] : displayed)
-                        }
+                    let extras = chosen == .favorites && query.isEmpty ? otherFavorites : []
+                    ForEach(extras) { channel in WithPerceptionTracking { savedRow(channel, records: records) } }
+                    if displayed.isEmpty && platformRecord?.platforms.isEmpty != false && extras.isEmpty {
+                        Text(searchable ? "没有匹配的频道" : "暂无频道").foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity).padding(.vertical, 40)
                     }
-                }
-            }.padding().localDockScrollInsets()
+                    ForEach(displayed) { station in
+                        WithPerceptionTracking {
+                            let owner = owners[station.id].flatMap { sources[$0] }
+                            stationRow(station, owner: owner, showSource: searchable || !isSource(chosen)) {
+                                lastStation = station.id
+                                store.playIPTV(station, lineup: searchable ? owner?.stations ?? [station] : displayed)
+                            }
+                        }
+                        .id(station.id)
+                    }
+                }.padding().localDockScrollInsets()
+                    .background {
+                        IPTVPanelInitialReveal(target: store.playing == nil ? IPTVPanelPosition.stationID(in: displayed, currentID: lastStation) : nil) {
+                            proxy.scrollTo($0, anchor: .center)
+                        }.id(revealRevision)
+                    }
+            }
         }
     }
 

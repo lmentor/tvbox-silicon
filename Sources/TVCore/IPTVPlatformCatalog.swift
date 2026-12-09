@@ -129,6 +129,10 @@ extension IPTVPlatform {
     }
 
     static func resolve(_ channel: Channel, room: IPTVRoomAddress) async throws -> ResolvedRoom {
+        if await registered(room) == nil {
+            try await IPTVLibrary.shared.refreshMissingAfterBackup(sourceID: room.sourceID)
+            try Task.checkCancellation()
+        }
         guard let platform = await registered(room) else { throw TVError.unsupported("该房间的直播来源已停用或移除，请在直播设置中重新启用。") }
         let result = try await platform.resolveCurrent(channel, room: room)
         try Task.checkCancellation()

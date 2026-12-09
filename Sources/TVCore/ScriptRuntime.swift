@@ -13,6 +13,23 @@ public actor ScriptRuntime {
     private var importedFilesBySession: [String: [String]] = [:]
     private var importedFileGenerations: [String: UUID] = [:]
     private static let maximumSessions = 10
+    private var restoringBackup = false
+    private var requests: [UUID: Task<[String: JSONValue], Error>] = [:]
+
+    /// Account/profile restoration holds this admission gate until both file
+    /// application and rollback (if needed) have finished. Await real native fences
+    /// so an old request cannot write its in-memory preferences over restored files.
+    public func prepareForBackupRestore() async {
+        restoringBackup = true
+        let running = Array(requests.values)
+        for request in running { request.cancel() }
+        for request in running { _ = try? await request.value }
+        let cached = Array(sessions.values)
+        sessions = [:]; recent = []; importedFilesBySession = [:]; importedFileGenerations = [:]
+        for session in cached { await session.closeAndWait() }
+    }
+
+    public func finishBackupRestore() { restoringBackup = false }
 
     /// Legacy imports keep a stable address across file replacements. Retire
     /// only dependent VMs; their preferences remain in the same profile folder.
@@ -35,22 +52,46 @@ public actor ScriptRuntime {
     }
 
     public func request(site: Site, scriptURL: URL, params: [String: String], http: HTTPClient, origin: URL) async throws -> [String: JSONValue] {
-        let started = ContinuousClock.now
-        let session = try await self.session(site: site, scriptURL: scriptURL, origin: origin, http: http)
+        guard !restoringBackup else { throw CancellationError() }
         try Task.checkCancellation()
-        let envelope = try await session.call(params)
-        if let message = PluginFailure.message(envelope) {
-            Diagnostics.shared.record(.error, "script.request", PluginFailure.diagnostic(source: site.key, envelope))
-            throw TVError.unsupported(message)
-        }
-        guard let text = envelope["result"]?.string, !text.isEmpty else {
-            throw TVError.unsupported(L10n.text("The plugin returned no content. Try another source."))
-        }
-        Diagnostics.shared.record(.info, "script.request", "source=\(site.key) completed duration=\(started.duration(to: .now)) bytes=\(text.utf8.count)")
-        return try await CatalogResponseParser.decode(Data(text.utf8), maximumBytes: params["wd"] == nil ? BoundedHTTPData.catalogBytes : BoundedHTTPData.searchBytes)
+        let id = UUID()
+        let operation = Task { try await self.performRequest(site: site, scriptURL: scriptURL, params: params, http: http, origin: origin) }
+        requests[id] = operation
+        defer { requests[id] = nil }
+        return try await withTaskCancellationHandler {
+            let result = try await operation.value
+            try Task.checkCancellation()
+            return result
+        } onCancel: { operation.cancel() }
     }
 
-    private func session(site: Site, scriptURL: URL, origin: URL, http: HTTPClient) async throws -> ScriptSession {
+    private func performRequest(site: Site, scriptURL: URL, params: [String: String], http: HTTPClient, origin: URL) async throws -> [String: JSONValue] {
+        let started = ContinuousClock.now
+        let transient = params["wd"] != nil
+        let session = try await self.session(site: site, scriptURL: scriptURL, origin: origin, http: http, transient: transient)
+        do {
+            try Task.checkCancellation()
+            let envelope = try await session.call(params)
+            if let message = PluginFailure.message(envelope) {
+                Diagnostics.shared.record(.error, "script.request", PluginFailure.diagnostic(source: site.key, envelope))
+                throw TVError.unsupported(message)
+            }
+            guard let text = envelope["result"]?.string, !text.isEmpty else {
+                throw TVError.unsupported(L10n.text("The plugin returned no content. Try another source."))
+            }
+            Diagnostics.shared.record(.info, "script.request", "source=\(site.key) completed duration=\(started.duration(to: .now)) bytes=\(text.utf8.count)")
+            let result = try await CatalogResponseParser.decode(Data(text.utf8), maximumBytes: transient ? BoundedHTTPData.searchBytes : BoundedHTTPData.catalogBytes)
+            // Like manga global search, a source releases its VM and pending native
+            // requests before returning the admission permit. Keep on-disk profiles.
+            if transient { await session.closeAndWait() }
+            return result
+        } catch {
+            if transient { await session.closeAndWait() }
+            throw error
+        }
+    }
+
+    private func session(site: Site, scriptURL: URL, origin: URL, http: HTTPClient, transient: Bool = false) async throws -> ScriptSession {
         var ext: String
         if let value = try site.pluginExtension(origin: origin) {
             ext = try value.string ?? String(decoding: JSONEncoder().encode(value), as: UTF8.self)
@@ -63,7 +104,7 @@ public actor ScriptRuntime {
         let profile = ScriptAssets.profiles.appendingPathComponent(PluginChecksum.sha256(Data((site.key + "\n" + origin.absoluteString).utf8)), isDirectory: true)
         while true {
             try Task.checkCancellation()
-            if let existing = sessions[key] {
+            if !transient, let existing = sessions[key] {
                 recent.removeAll { $0 == key }; recent.append(key)
                 return existing
             }
@@ -78,9 +119,10 @@ public actor ScriptRuntime {
                 throw error
             }
             guard generations == dependencies.map({ importedFileGenerations[$0] }) else {
-                session.close()
+                await session.closeAndWait()
                 continue
             }
+            if transient { return session }
             if let existing = sessions[key] {
                 session.close()
                 recent.removeAll { $0 == key }; recent.append(key)
@@ -328,7 +370,10 @@ final class ScriptBridge: @unchecked Sendable {
     private let profile: URL
     private let label: String
     private let supplied: [String: String]
-    private var preferences: [String: String]
+    // Fixed lock stripes bound registry memory while every bridge using the same
+    // profile shares its read/merge/write lock, including transient search VMs.
+    private static let preferenceLocks = (0..<32).map { _ in NSLock() }
+    private let preferenceLock: NSLock
     private var preferencesFile: URL { profile.appendingPathComponent("preferences.json") }
     private let pending = PendingRequests()
     private let handler: ScriptHostExtension?
@@ -350,10 +395,10 @@ final class ScriptBridge: @unchecked Sendable {
     init(profile: URL, label: String, supplied: [String: String] = [:], extension handler: ScriptHostExtension? = nil) {
         self.handler = handler
         self.profile = profile
+        self.preferenceLock = Self.preferenceLocks[Int(UInt(bitPattern: profile.standardizedFileURL.path.hashValue) % 32)]
         self.label = label
         self.supplied = supplied
         try? FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
-        preferences = (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: profile.appendingPathComponent("preferences.json")))) ?? [:]
     }
 
     func answer(_ operation: String, _ argument: String) throws -> String? {
@@ -389,13 +434,21 @@ final class ScriptBridge: @unchecked Sendable {
             let parts = try JSONDecoder().decode([String].self, from: Data(argument.utf8))
             guard parts.count >= 3 else { throw ScriptHostError("invalid storage request") }
             let key = String(decoding: try JSONSerialization.data(withJSONObject: [parts[1], parts[2]]), as: UTF8.self)
-            switch parts[0] {
-            case "get": return preferences[key] ?? ""
-            case "set": preferences[key] = parts.count > 3 ? parts[3] : ""
-            default: preferences.removeValue(forKey: key)
+            return try preferenceLock.withLock {
+                // Browse and search may coexist. Always read the current persisted
+                // state, then modify just this key under their shared profile lock.
+                var preferences: [String: String]
+                if FileManager.default.fileExists(atPath: preferencesFile.path) {
+                    preferences = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: preferencesFile))
+                } else { preferences = [:] }
+                switch parts[0] {
+                case "get": return preferences[key] ?? ""
+                case "set": preferences[key] = parts.count > 3 ? parts[3] : ""
+                default: preferences.removeValue(forKey: key)
+                }
+                try JSONEncoder().encode(preferences).write(to: preferencesFile, options: .atomic)
+                return nil
             }
-            if let data = try? JSONEncoder().encode(preferences) { try? data.write(to: preferencesFile, options: .atomic) }
-            return nil
         default:
             if let handled = try handler?.answer(operation, argument) { return handled }
             throw ScriptHostError("unsupported host operation \(operation)")

@@ -20,7 +20,8 @@ import { normalizeMobilePlayback } from './mobile-playback.mjs';
 import { segmentedMP4Index, segmentedRepresentation } from './segmented-mp4.mjs';
 import { fetchTMDB } from './tmdb-transport.mjs';
 import { IntroSkip } from './remote-skip.mjs';
-import { enrichCacheCoverage } from './cache-file-timeline.mjs';
+import { enrichCacheCoverage, generatedDASHTrack, generatedDASHTimeRanges } from './cache-file-timeline.mjs';
+import { TelegramService } from './telegram-service.mjs';
 
 const defaults = {
   tmdb: { panApiBase: 'https://so.252035.xyz', panToken: '', ...panSearchDefaults },
@@ -43,6 +44,7 @@ export class MobileServices {
     this.ai = new AISubtitleService(this.settings, () => this.session);
     this.subtitles = new OnlineSubtitles(directory, this.settings, () => this.session);
     this.hls = new HlsProxy({ baseUrl: baseURL });
+    this.videoCacheRevision = 0;
     this.cache = new MediaCache({ dataDirectory: directory, baseUrl: baseURL });
     this.dashCache = new DashCache({ baseURL, cache: this.cache });
     this.cache.handleManifest = async (resource, request, response, upstream, preview = false) => {
@@ -70,6 +72,7 @@ export class MobileServices {
     this.baseURL = typeof baseURL === 'function' ? baseURL : () => baseURL;
     this.playbackManifests = new Map();
     this.introSkip = new IntroSkip();
+    this.telegram = new TelegramService(directory, baseURL);
   }
 
   assertSession(params) {
@@ -77,6 +80,7 @@ export class MobileServices {
     return this.session;
   }
   async call(method, params = {}, signal) {
+    if (method.startsWith('telegram.')) return await this.telegram.call(method, params, signal);
     switch (method) {
       case 'intro.plan': {
         const session = this.assertSession(params);
@@ -92,50 +96,63 @@ export class MobileServices {
       case 'playback.prepare': {
         signal?.throwIfAborted();
         const id = params.id || randomUUID(), url = String(params.url || '');
-        if (params.audioUrl && !/^https?:\/\//i.test(url)) throw new Error('当前分离音轨需要 HTTP/HTTPS 视频地址，请选择其他线路');
-        if (!/^https?:\/\//i.test(url)) return { url, headers: params.headers || {} };
-        const audio = /^https?:\/\//i.test(params.audioUrl || '') ? params.audioUrl : '';
-        if (params.isLive === true && audio) throw new Error('当前直播带有分离音轨，请选择完整音视频线路');
-        const format = String(params.format || '').toLowerCase();
+        const audio = params.audioUrl || '';
+        if (audio && (!URL.canParse(audio) || !/^https?:\/\//i.test(audio) || !new URL(audio).hostname))
+          throw new Error('当前分离音轨需要有效的 HTTP/HTTPS 音频地址');
+        const native = params.nativeTracks === true;
+        const companion = audio && native ? { audioUrl: audio, audioHeaders: params.audioHeaders || params.headers || {} } : {};
+        const original = { url, headers: params.headers || {}, ...companion };
+        if (!/^https?:\/\//i.test(url)) {
+          if (audio) {
+            const local = native && URL.canParse(url) ? new URL(url) : null;
+            if (!local || local.protocol !== 'file:' || local.hostname) throw new Error('当前分离音轨需要本地文件或 HTTP/HTTPS 视频地址');
+          }
+          return original;
+        }
+        if (params.isLive === true && audio && !native) throw new Error('当前直播带有分离音轨，请选择完整音视频线路');
+        const format = String(params.format || '').toLowerCase().split(';', 1)[0].trim();
         const knownFile = /^(?:mp4|m4v|mov|mkv|avi|flv|webm|ts|m2ts|mp3|m4a|aac|flac|wav|ogg|opus|wma|aiff|ape)$/.test(format)
           || /\.(?:mp4|m4v|mov|mkv|avi|flv|webm|ts|m2ts|mp3|m4a|aac|flac|wav|ogg|opus|wma|aiff|ape)$/i.test(new URL(url).pathname);
-        const hls = format === 'm3u8' || /\.m3u8(?:[?#]|$)/i.test(url);
-        if (audio && (hls || format === 'mpd' || /\.mpd(?:[?#]|$)/i.test(url))) throw new Error('当前播放清单另带分离音轨，暂不支持此组合，请选择完整音视频线路');
+        const container = format && format !== 'application/octet-stream' ? format : new URL(url).pathname.split('.').at(-1).toLowerCase();
+        const hls = ['m3u8', 'application/vnd.apple.mpegurl', 'application/x-mpegurl'].includes(container);
+        const dash = ['mpd', 'application/dash+xml'].includes(container);
+        const cleanPlaylist = params.adClean === true && !audio;
+        if (audio && (hls || dash) && !native) throw new Error('当前播放清单另带分离音轨，暂不支持此组合，请选择完整音视频线路');
         if (params.scopeIPTVHeaders === true || params.sniffIPTVInput === true) {
-          if (audio) throw new Error('此直播线路携带独立音轨，请选择其他线路');
-          const privateHeaders = [...new Headers(params.headers || {}).keys()].some(name =>
-            !['user-agent', 'accept', 'accept-language'].includes(name));
-          const scoped = params.scopeIPTVHeaders === true || privateHeaders || !!new URL(url).username || !!new URL(url).password;
-          const protectedInput = this.hls.prepare({ id, isLive: params.isLive === true,
-            qualities: [{ url, headers: params.headers || {}, format }] },
-          { enabled: params.adClean === true, forceProxy: true, scopeIPTVHeaders: scoped, sniffInput: !scoped }).qualities[0];
-          if (!this.hls.lookup(protectedInput.url)) throw new Error('直播转发服务尚未就绪');
-          return { url: protectedInput.url, headers: scoped ? {} : params.headers || {}, ownerID: id };
+          if (audio && !native) throw new Error('此直播线路携带独立音轨，请选择其他线路');
+          const inputs = [{ url, headers: original.headers, format }];
+          if (audio) inputs.push({ url: audio, headers: companion.audioHeaders });
+          const scoped = params.scopeIPTVHeaders === true || inputs.some(input => new URL(input.url).username || new URL(input.url).password
+            || [...new Headers(input.headers).keys()].some(name => !['user-agent', 'accept', 'accept-language'].includes(name)));
+          const protectedInputs = this.hls.prepare({ id, isLive: params.isLive === true, qualities: inputs },
+            { enabled: cleanPlaylist, forceProxy: true, scopeIPTVHeaders: scoped, sniffInput: !scoped }).qualities;
+          if (protectedInputs.some(input => !this.hls.lookup(input.url))) throw new Error('直播转发服务尚未就绪');
+          return { url: protectedInputs[0].url, headers: scoped ? {} : original.headers, ownerID: id,
+            ...(audio ? {audioUrl: protectedInputs[1].url, audioHeaders: scoped ? {} : companion.audioHeaders} : {}) };
         }
-        if (hls && (params.adClean === true || params.enabled === true && params.isLive !== true)) {
-          const owner = params.enabled === true && params.isLive !== true ? this.cache.createSession(id,
-            { enabled: true, sizeGB: Math.max(1, Math.min(4, Number(params.sizeGB) || 1)) }) : null;
+        if (hls && (cleanPlaylist || params.enabled === true && params.isLive !== true)) {
+          // The ad-cleaning transport may already be open when the user
+          // enables the cache. Its existing child URLs follow the same owner.
+          const owner = params.isLive !== true ? this.cache.createVideoSession(id,
+            { enabled: params.enabled === true, sizeGB: Math.max(1, Math.min(4, Number(params.sizeGB) || 1)) }, params, this.telegram.cacheIdentity(url)) : null;
           const prepared = this.hls.prepare({ id, isLive: params.isLive === true,
             qualities: [{ url, headers: params.headers || {}, format: 'm3u8' }] },
-            { enabled: params.adClean === true, forceProxy: !!owner, mediaCache: this.cache, cacheOwner: owner }).qualities[0];
-          return { ...prepared, ownerID: id };
+            { enabled: cleanPlaylist, forceProxy: !!owner, mediaCache: this.cache, cacheOwner: owner }).qualities[0];
+          return { ...prepared, ...companion, ownerID: id };
         }
-        if ((format === 'mpd' || /\.mpd(?:[?#]|$)/i.test(url)) && params.enabled === true && params.isLive !== true) {
-          const owner = this.cache.createSession(id, { enabled: true, sizeGB: Math.max(1, Math.min(4, Number(params.sizeGB) || 1)) });
+        if (dash && params.enabled === true && params.isLive !== true) {
+          const owner = this.cache.createVideoSession(id, { enabled: true, sizeGB: Math.max(1, Math.min(4, Number(params.sizeGB) || 1)) }, params, this.telegram.cacheIdentity(url));
           const cacheUrl = this.dashCache.prepare(id, url, params.headers || {}, owner);
-          return { url, headers: params.headers || {}, cacheUrl, ownerID: id };
+          return { ...original, cacheUrl, ownerID: id };
         }
-        if (hls || format === 'mpd' || /\.mpd(?:[?#]|$)/i.test(url)) return { url, headers: params.headers || {} };
-        if (params.isLive === true) return { url, headers: params.headers || {} };
+        if (hls || dash || params.isLive === true) return original;
         // KSPlayer opens native inputs independently. Keep their original
         // addresses/headers as demux identities; optional cache endpoints only
         // transport the same bytes through FFmpeg's IO callback.
-        if (params.nativeTracks === true) {
-          const original = { url, headers: params.headers || {},
-            ...(audio ? { audioUrl: audio, audioHeaders: params.audioHeaders || params.headers || {} } : {}) };
+        if (native) {
           if (params.enabled !== true) return original;
-          const owner = this.cache.createSession(id, { enabled: true,
-            sizeGB: Math.max(1, Math.min(4, Number(params.sizeGB) || 1)) });
+          const owner = this.cache.createVideoSession(id, { enabled: true,
+            sizeGB: Math.max(1, Math.min(4, Number(params.sizeGB) || 1)) }, params, this.telegram.cacheIdentity(url));
           const video = this.cache.resource(owner, url, params.headers || {});
           video.forwardCache = true;
           video.adClean = params.adClean === true;
@@ -146,8 +163,8 @@ export class MobileServices {
           return { ...original, cacheUrl, ...(sound ? { audioCacheUrl: this.cache.url(sound, 'm4a') } : {}), ownerID: id };
         }
         if (!audio && params.enabled !== true) return { url, headers: params.headers || {} };
-        const owner = this.cache.createSession(id, { enabled: params.enabled === true,
-          sizeGB: Math.max(1, Math.min(4, Number(params.sizeGB) || 1)) });
+        const owner = this.cache.createVideoSession(id, { enabled: params.enabled === true,
+          sizeGB: Math.max(1, Math.min(4, Number(params.sizeGB) || 1)) }, params, this.telegram.cacheIdentity(url));
         const video = this.cache.resource(owner, url, params.headers || {});
         video.forwardCache = true;
         video.adClean = params.adClean === true;
@@ -183,6 +200,8 @@ export class MobileServices {
           ]);
           signal?.throwIfAborted();
         } catch (error) { await this.cache.release(id); throw error; }
+        owner.generatedDASH = { tracks: [generatedDASHTrack(video, videoIndex), generatedDASHTrack(sound, audioIndex)],
+          duration: seconds };
         const representation = (index, address, id, mime, bandwidth) => index
           ? segmentedRepresentation(index, address, id, mime, bandwidth, xml)
           : `<AdaptationSet contentType="${id}" mimeType="${mime}"><Representation id="${id}" bandwidth="${bandwidth}"><BaseURL>${xml(address)}</BaseURL></Representation></AdaptationSet>`;
@@ -193,13 +212,31 @@ export class MobileServices {
         return { url: `${this.baseURL()}/playback/${token}.mpd`, headers: {}, ownerID: id, originalUrl: url, audioUrl: audio,
           indexedTracks: { video: !!videoIndex, audio: !!audioIndex } };
       }
+      case 'playback.live.status': {
+        return { renewable: !!this.hls.liveRenewal(params.id, params.url, params.expectedURL) };
+      }
+      case 'playback.live.renew': {
+        return { renewed: await this.hls.renewLive(params.id, params.url, params.expectedURL,
+          params.upstreamURL, params.headers || {}, signal) };
+      }
       case 'playback.release': {
         for (const [key, value] of this.playbackManifests) if (value.id === params.id) this.playbackManifests.delete(key);
-        await this.hls.release(params.id); this.dashCache.release(params.id); await this.cache.release(params.id); return { released: true };
+        const stopped = this.hls.release(params.id);
+        this.dashCache.release(params.id);
+        await Promise.all([stopped, this.cache.release(params.id, { retainForResume: params.retainForResume === true })]);
+        return { released: true };
       }
       case 'playback.cache.stats': {
         if (!params.id) return this.cache.videoStatistics();
         const owner = this.cache.owners.get(params.id), revision = owner?.cacheRevision;
+        if (owner && typeof params.thermallyLimited === 'boolean' && params.thermallyLimited !== owner.thermallyLimited) {
+          owner.thermallyLimited = params.thermallyLimited;
+          if (owner.thermallyLimited) await this.hls.stopPrefetch(params.id);
+          else {
+            const selection = this.hls.selections.get(params.id);
+            if (selection) this.hls.startPrefetch(selection);
+          }
+        }
         const statistics = this.cache.statistics(params.id);
         if (!statistics) return null;
         const coverage = await enrichCacheCoverage(this.cache, params.id, statistics.coverage);
@@ -210,7 +247,9 @@ export class MobileServices {
           const current = this.cache.statistics(params.id);
           return current ? { ...current, coverage: [], timeRanges: [] } : null;
         }
-        return { ...statistics, coverage, timeRanges: this.hls.cachedTimeRanges(params.id, statistics.coverage) };
+        const timeRanges = owner.generatedDASH ? generatedDASHTimeRanges(owner.generatedDASH, coverage)
+          : this.hls.cachedTimeRanges(params.id, statistics.coverage);
+        return { ...statistics, coverage, timeRanges };
       }
       case 'playback.cache.clear': {
         await this.hls.stopPrefetches({ clear: true });
@@ -242,7 +281,7 @@ export class MobileServices {
           let upstream;
           try {
             upstream=await this.cache.open(resource,'GET',`bytes=0-${limit-1}`,'',combined);
-            const meta=this.cache.accept(resource,upstream.response);
+            const meta=this.cache.accept(resource,upstream.response,upstream.url);
             if (upstream.response.status !== 206 || !meta || meta.start !== 0) continue;
             for await (const data of this.cache.body(resource,upstream,meta,combined,limit)) received+=data.length;
           } finally {
@@ -254,9 +293,12 @@ export class MobileServices {
       }
       case 'settings.set': {
         if (params.videoCache) {
+          const revision = ++this.videoCacheRevision;
           await this.hls.stopPrefetches();
-          await this.cache.update(params.videoCache);
-          this.hls.resumePrefetches();
+          if (this.videoCacheRevision === revision) {
+            await this.cache.update(params.videoCache);
+            if (this.videoCacheRevision === revision) this.hls.resumePrefetches();
+          }
         }
         if (params.tmdb) {
           const config = { ...defaults.tmdb, ...params.tmdb };
@@ -430,16 +472,40 @@ export class MobileServices {
     }
   }
   async dispatch(method, params, operationId, signal) {
+    if (method === 'backup.prepare') {
+      this.backupSuspended = true;
+      this.ai.cancel(); this.subtitles.cancel(); this.live.close();
+      const active = [...this.operations.values()];
+      for (const operation of active) operation.controller.abort();
+      await this.telegram.call('telegram.backup.pause');
+      await Promise.all(active.map(operation => operation.completed));
+      // read() joins JsonStore's queued writes without replacing its durable data.
+      await this.subtitles.downloads.read();
+      signal?.throwIfAborted();
+      return { prepared: true };
+    }
+    if (method === 'backup.finish') {
+      // Replace cached metadata only after every old writer has completed.
+      const subtitles = new OnlineSubtitles(this.directory, this.settings, () => this.session);
+      await subtitles.downloads.ready;
+      this.subtitles = subtitles;
+      await this.telegram.call('telegram.backup.reload');
+      this.session = null; this.events = []; this.document = null; this.danmakuRevision++;
+      this.backupSuspended = false;
+      return { restored: true };
+    }
+    if (this.backupSuspended && method !== 'operation.cancel') throw new Error('正在备份或恢复，请稍后再试');
     if (method === 'operation.cancel' && operationId === params.id) operationId = undefined;
     const controller = new AbortController();
     let finish;
     const operation = { controller, completed: new Promise(resolve => { finish = resolve; }) };
-    if (operationId) {
-      const previous = this.operations.get(operationId);
+    const operationKey = operationId || Symbol('media-operation');
+    {
+      const previous = this.operations.get(operationKey);
       // Duplicate external IDs cannot create a second cleanup chain while the
       // first invocation still owns native resources.
       if (previous) throw new Error('The media operation is already running');
-      this.operations.set(operationId, operation);
+      this.operations.set(operationKey, operation);
     }
     const abort = () => controller.abort(signal.reason);
     signal?.addEventListener('abort', abort, { once: true });
@@ -447,12 +513,13 @@ export class MobileServices {
     try { controller.signal.throwIfAborted(); return await this.call(method, params, controller.signal); }
     finally {
       signal?.removeEventListener('abort', abort);
-      if (this.operations.get(operationId) === operation) this.operations.delete(operationId);
+      if (this.operations.get(operationKey) === operation) this.operations.delete(operationKey);
       finish();
     }
   }
   async handle(request, response) {
     const url = new URL(request.url, 'http://127.0.0.1');
+    if (url.pathname.startsWith('/telegram-media/')) return await this.telegram.handle(request, response);
     if (url.pathname.startsWith('/playback/')) {
       const token = /^\/playback\/([a-f0-9]{48})\.mpd$/.exec(url.pathname)?.[1];
       const stored = token && this.playbackManifests.get(token);
@@ -466,5 +533,5 @@ export class MobileServices {
     if (!url.pathname.startsWith('/hls/')) return false;
     return await this.hls.handle(request, response, url);
   }
-  async close() { this.live.close(); this.ai.cancel(); this.subtitles.cancel(); await this.hls.close(); this.dashCache.close(); this.playbackManifests.clear(); for (const job of this.operations.values()) job.controller.abort(); await this.cache.close(); }
+  async close() { await this.telegram.close(); this.live.close(); this.ai.cancel(); this.subtitles.cancel(); await this.hls.close(); this.dashCache.close(); this.playbackManifests.clear(); for (const job of this.operations.values()) job.controller.abort(); await this.cache.close(); }
 }

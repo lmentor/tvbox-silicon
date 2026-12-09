@@ -41,6 +41,40 @@ public struct MusicQueue: Codable, Equatable, Sendable {
     }
     public var repeatingTrackCount: Int { shuffledBounds?.count ?? tracks.count }
 
+    /// Appending a selection keeps its first occurrence and skips recordings already queued.
+    /// Catalog IDs also recognize a merged search result without conflating equal song titles.
+    public static func uniqueAdditions(_ incoming: [MusicTrack], existing: [MusicTrack] = []) -> [MusicTrack] {
+        var identities = Set(existing.map(\.id))
+        var catalogIDs: [MusicPlatform: Set<String>] = [:]
+        for track in existing where track.source == nil {
+            for (platform, id) in track.ids where !id.isEmpty { catalogIDs[platform, default: []].insert(id) }
+        }
+        return incoming.filter { track in
+            let duplicate = identities.contains(track.id) || track.source == nil && track.ids.contains {
+                !$0.value.isEmpty && catalogIDs[$0.key]?.contains($0.value) == true
+            }
+            identities.insert(track.id)
+            if track.source == nil {
+                for (platform, id) in track.ids where !id.isEmpty { catalogIDs[platform, default: []].insert(id) }
+            }
+            return !duplicate
+        }
+    }
+
+    fileprivate var validBackupState: Bool {
+        guard tracks.isEmpty ? index == 0 : tracks.indices.contains(index),
+              tracks.allSatisfy({ $0.duration.map { $0.isFinite && $0 >= 0 } ?? true }) else { return false }
+        if let originalOrder {
+            guard originalOrder.count == tracks.count, Set(originalOrder).count == tracks.count,
+                  originalOrder.allSatisfy(tracks.indices.contains) else { return false }
+        }
+        if let shuffledBounds {
+            guard originalOrder != nil, !shuffledBounds.isEmpty, shuffledBounds.lowerBound >= 0,
+                  shuffledBounds.upperBound <= tracks.count else { return false }
+        }
+        return true
+    }
+
     /// Added songs must not drag a book's chapters into the music shuffle pass.
     public mutating func setDomainShuffled(_ enabled: Bool) {
         guard let current else { return }
@@ -157,6 +191,32 @@ public struct MusicQueue: Codable, Equatable, Sendable {
         return current
     }
 
+    /// Removes one occurrence. Other deletions keep the current song selected;
+    /// deleting it selects its successor, or the previous song at the tail.
+    @discardableResult public mutating func remove(at position: Int) -> MusicTrack? {
+        guard tracks.indices.contains(position) else { return nil }
+        if var order = originalOrder {
+            let removedOriginal = order.remove(at: position)
+            originalOrder = order.map { $0 > removedOriginal ? $0 - 1 : $0 }
+        }
+        if let bounds = shuffledBounds {
+            let lower = bounds.lowerBound - (position < bounds.lowerBound ? 1 : 0)
+            let upper = bounds.upperBound - (position < bounds.upperBound ? 1 : 0)
+            if lower < upper { shuffledBounds = lower..<upper }
+            else { preservePlaybackOrder() }
+        }
+        let removed = tracks.remove(at: position)
+        if tracks.isEmpty {
+            index = 0
+            preservePlaybackOrder()
+        } else if position < index {
+            index -= 1
+        } else if index >= tracks.count {
+            index = tracks.count - 1
+        }
+        return removed
+    }
+
     /// Puts `new` right after the current song.
     public mutating func insertNext(_ new: [MusicTrack]) {
         if let bounds = shuffledBounds, bounds.contains(index) {
@@ -233,6 +293,22 @@ public struct MusicHistoryEntry: Codable, Equatable, Identifiable, Sendable {
         var favoriteCollections: [MusicCollection]?
     }
 
+    /// Validate the actual persisted schema before a backup may replace a working music library.
+    public nonisolated static func validateBackup(_ data: Data) throws {
+        let saved = try JSONDecoder().decode(Saved.self, from: data)
+        let validHistory = saved.history.allSatisfy { entry in
+            entry.playedAt.timeIntervalSinceReferenceDate.isFinite &&
+                (entry.track?.duration.map { $0.isFinite && $0 >= 0 } ?? true)
+        }
+        let validResume = saved.resumePoint.map { point in
+            point.position.isFinite && point.position >= 0 && point.savedAt.timeIntervalSinceReferenceDate.isFinite &&
+                point.queue.validBackupState
+        } ?? true
+        guard validHistory, validResume else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "音乐备份含有无效的播放时间或队列位置。"))
+        }
+    }
+
     public init(file: URL?) {
         self.file = file
         if let file, let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode(Saved.self, from: data) {
@@ -242,6 +318,19 @@ public struct MusicHistoryEntry: Codable, Equatable, Identifiable, Sendable {
             resumePoint = saved.resumePoint
             favoriteCollections = saved.favoriteCollections ?? []
         }
+    }
+
+    public func prepareForBackupRestore() { flush() }
+
+    public func reloadAfterBackup() {
+        saveTask?.cancel(); saveTask = nil
+        writer.sync {}
+        history = []; resumePoint = nil; favoriteCollections = []
+        guard let file, let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode(Saved.self, from: data) else { return }
+        var seen = Set<String>()
+        history = Array(saved.history.filter { $0.track != nil && seen.insert($0.id).inserted }.prefix(Self.historyLimit))
+        resumePoint = saved.resumePoint
+        favoriteCollections = saved.favoriteCollections ?? []
     }
 
     /// A song started playing on its own: it moves to the top, once.

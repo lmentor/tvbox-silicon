@@ -2,8 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { AppError } from './errors.mjs';
 import { cardNavigation, posterAddress } from './catalog.mjs';
 import { lyricText } from './lyrics.mjs';
-import { splitProxyTracks } from './media-streams.mjs';
-import { originalHlsMedia } from './source-media.mjs';
 import { normalizeLiveDanmaku } from './live-danmaku-config.mjs';
 
 const string = (value) => (value == null ? '' : String(value));
@@ -144,7 +142,8 @@ export function normalizePlayResult(
   }
   if (!result || typeof result !== 'object') throw new AppError('PLAY_EMPTY', '来源未返回播放信息');
   const header = normalizeHeaders(result.header || result.headers);
-  const format = declaredFormat(result.format || result.extra?.format) || mediaFormat(request, episodeName);
+  const format = declaredFormat(result.format || result.extra?.format) || declaredFormat(result.type);
+  const inferredFormat = mediaFormat(request, episodeName);
   const resolve = (value) => {
     const url = string(value)
       .trim()
@@ -162,6 +161,14 @@ export function normalizePlayResult(
     return resolve(prefix ? prefix + string(value).trim() : value);
   };
   const qualities = [];
+  const objectQuality = (item, address) => ({
+    name: string(item.name || item.label || '默认'),
+    url: mediaUrl(address),
+    headers: { ...header, ...normalizeHeaders(item.header || item.headers) },
+    format: declaredFormat(item.format || item.type) || format,
+    audioUrl: resolve(item.audio || item.audioUrl || item.audio_url),
+    audioHeaders: normalizeHeaders(item.audioHeaders || item.audio_header),
+  });
   const raw = [
     result.url,
     result.urls,
@@ -194,22 +201,12 @@ export function normalizePlayResult(
     } else
       for (const item of raw) {
         if (item && typeof item === 'object')
-          qualities.push({
-            name: string(item.name || item.label || '默认'),
-            url: mediaUrl(item.url || item.link || item.src || item.m3u8),
-            headers: { ...header, ...normalizeHeaders(item.header || item.headers) },
-            format: declaredFormat(item.format) || format,
-          });
+          qualities.push(objectQuality(item, item.url || item.link || item.src || item.m3u8));
       }
   } else if (raw && typeof raw === 'object') {
     const objectUrl = raw.url || raw.link || raw.src || raw.m3u8;
     if (typeof objectUrl === 'string')
-      qualities.push({
-        name: string(raw.name || raw.label || '默认'),
-        url: mediaUrl(objectUrl),
-        headers: { ...header, ...normalizeHeaders(raw.header || raw.headers) },
-        format: declaredFormat(raw.format) || pathFormat(objectUrl) || format,
-      });
+      qualities.push(objectQuality(raw, objectUrl));
     else
       for (const [name, url] of Object.entries(raw))
         if (typeof url === 'string')
@@ -217,17 +214,10 @@ export function normalizePlayResult(
   }
   const available = qualities
     .filter((q) => q.url)
-    .map((quality) => {
-      if (Number(result.parse) === 1) {
-        return { ...quality, format: '' };
-      }
-      const original = originalHlsMedia(quality.url, baseUrl);
-      if (original) quality = { ...quality, url: original, fallbackUrl: quality.url, format: 'm3u8' };
-      const streams = splitProxyTracks(quality.url, baseUrl);
-      return streams
-        ? { ...quality, url: streams.videoUrl, audioUrl: streams.audioUrl, format: 'mp4' }
-        : { ...quality, format: pathFormat(quality.url) || quality.format };
-    });
+    .map(quality => ({ ...quality,
+      format: Number(result.parse) === 1 ? '' : quality.format || pathFormat(quality.url) || inferredFormat,
+      formatDeclared: Number(result.parse) !== 1 && Boolean(quality.format),
+    }));
   if (!available.length)
     throw new AppError(
       'PLAY_EMPTY',
@@ -333,7 +323,7 @@ export function normalizePlayResult(
     lyrics,
     lyricsUrl,
     lyricsHeaders,
-    audioUrl: resolve(result.audio || extra.audio || extra.audio_url || ''),
+    audioUrl: resolve(result.audio || result.audioUrl || result.audio_url || extra.audio || extra.audioUrl || extra.audio_url),
     parse: Number(result.parse) === 1,
     position: Math.max(0, Number(position) || 0),
     duration: 0,

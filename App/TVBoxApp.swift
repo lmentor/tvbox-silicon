@@ -45,14 +45,21 @@ import TVCore
                         .task { Diagnostics.shared.record(.info, "app", "Application scene opened") }
                         .task { await ErrorReports.shared.start() }
                         .task {
+                            await store.loadSavedSubscriptions()
+                            guard !Task.isCancelled else { return }
                             #if os(iOS)
                             guard await LocalBackupCoordinator.recover(store) else { return }
+                            async let prepareRuntime: Void = store.prepareSelectedSubscriptionRuntime()
                             #endif
                             await store.restoreSubscription()
                             store.subscriptionUpdateForegroundChanged(scenePhase == .active)
                             store.startSubscriptionUpdates()
                             // After the saved subscriptions load, so the ones another device added load beside them.
                             store.cloudSync?.start()
+                            #if os(iOS)
+                            await FollowingNotifications.shared.reconcile(shows: store.followedShows.items)
+                            await prepareRuntime
+                            #endif
                         }
                         .task {
                             // Builds before 1.1 recorded no version, so earlier use shows as a saved subscription.
@@ -84,6 +91,30 @@ import TVCore
                         #endif
                         // A launch that ends while active, without passing through here, crashed or was ended.
                         .appOnChange(of: scenePhase, initial: true) { _, phase in ErrorReports.shared.onScreen(phase == .active) }
+                        #if os(iOS)
+                        .onReceive(NotificationCenter.default.publisher(for: FollowedShows.changed)) { _ in
+                            guard !store.restoringBackup, !store.backupRecoveryRequired else { return }
+                            Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: LocalBackupReload.changed)) { notice in
+                            guard LocalBackupReload.includes(notice, [.following]) else { return }
+                            Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: AirSchedules.changed).receive(on: RunLoop.main)) { _ in
+                            guard !store.restoringBackup, !store.backupRecoveryRequired else { return }
+                            Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: TMDBServiceSettings.changed).receive(on: RunLoop.main)) { _ in
+                            guard !store.restoringBackup, !store.backupRecoveryRequired else { return }
+                            Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+                            Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+                            Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+                        }
+                        #endif
                         .appOnChange(of: scenePhase) { _, phase in
                             if phase == .background { store.subscriptionUpdateForegroundChanged(false) }
                             if phase == .active { store.subscriptionUpdateForegroundChanged(true) }
@@ -96,6 +127,11 @@ import TVCore
                             }
                             if phase == .active {
                                 Task { await ErrorReports.shared.sendIfDue() }
+                                #if os(iOS)
+                                if !store.restoringBackup, !store.backupRecoveryRequired {
+                                    Task { await FollowingNotifications.shared.reconcile(shows: store.followedShows.items) }
+                                }
+                                #endif
                                 // Another viewer may have taken over the Apple TV: ask iCloud for what changed (#584).
                                 store.cloudSync?.refresh()
                             }

@@ -37,6 +37,11 @@ struct IPTVSettingsView: View {
                     }
                 }
             }
+            .task(id: library.records.filter(\.enabled).map(\.id)) {
+                do { try await library.refreshMissingAfterBackup() }
+                catch is CancellationError {}
+                catch { self.error = error.localizedDescription }
+            }
             .sheet(item: $editor) { destination in
                 NavigationStack {
                     switch destination {

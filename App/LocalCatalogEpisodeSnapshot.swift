@@ -18,6 +18,11 @@ struct LocalCatalogEpisodeSnapshot: Sendable {
     let entries: [LocalCatalogDetailEpisode]
     let ordered: [LocalCatalogDetailRules.EpisodeKey]
 
+    func group(containing episodeID: Episode.ID) -> Int? {
+        guard let position = ordered.firstIndex(where: { entries[$0.index].id == episodeID }) else { return nil }
+        return position / LocalCatalogDetailRules.groupSize
+    }
+
     /// A nonisolated async boundary keeps filename parsing and TMDB alignment
     /// on the generic executor, including the first uncached detail opening.
     nonisolated static func prepare(_ input: Input) async -> Self? {

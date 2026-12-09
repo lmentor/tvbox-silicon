@@ -47,8 +47,6 @@ struct CompactSubtitleStylePanel: View {
                                 .accessibilityIdentifier("player.subtitle.step." + step.formatted())
                         }
                     }
-                    Text(delay == 0 ? "同步 0 秒" : String(format: "%@ %.1f 秒", delay < 0 ? "提前" : "延后", abs(delay)))
-                        .monospacedDigit().accessibilityIdentifier("player.subtitle.delay")
                     HStack {
                         Button("提前 \(timingStep.formatted()) 秒") { changeDelay(currentDelay - timingStep, external: external) }
                             .accessibilityIdentifier("player.subtitle.earlier")
@@ -57,6 +55,7 @@ struct CompactSubtitleStylePanel: View {
                     }.buttonStyle(.bordered)
                     Button("重置字幕时间") { changeDelay(0, external: external) }.buttonStyle(.bordered).disabled(delay == 0)
                     PlaybackStyleRange(title: "延迟", value: Binding(get: { currentDelay }, set: { changeDelay($0, external: external) }), range: -60...60, step: 0.1, unit: " 秒")
+                        .accessibilityIdentifier("player.subtitle.delay")
                     Text("正值延后显示，负值提前显示。").font(.caption).foregroundStyle(.secondary)
                     if external {
                         LocalGlassChoicePicker(title: "原始帧率", selection: Binding(get: { subtitles.timing.rate?.id ?? "" }, set: { id in
@@ -211,15 +210,20 @@ private struct PlaybackStyleRange: View {
     var step = 1.0
     var unit = ""
     var body: some View {
-        VStack(spacing: 6) {
-            HStack { Text(title); Spacer(); Text(value.formatted(.number.precision(.fractionLength(0...2))) + unit).monospacedDigit().foregroundStyle(.secondary) }
-            HStack {
-                Slider(value: $value, in: range, step: step)
+        HStack(spacing: 8) {
+            Text(title).lineLimit(1).minimumScaleFactor(0.8)
+            Slider(value: $value, in: range, step: step)
+                .accessibilityLabel(title)
+                .accessibilityValue(value.formatted(.number.precision(.fractionLength(0...2))) + unit)
+                .frame(minWidth: 60)
+            HStack(spacing: 2) {
                 TextField(title, value: Binding(get: { value }, set: { if $0.isFinite { value = min(range.upperBound, max(range.lowerBound, $0)) } }), format: .number.precision(.fractionLength(0...2)))
                     .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
-                    .textFieldStyle(LocalGlassTextFieldStyle()).frame(width: 88)
+                    .monospacedDigit().textFieldStyle(LocalGlassTextFieldStyle()).frame(width: 72)
+                    .accessibilityLabel(title + "数值")
+                if !unit.isEmpty { Text(unit.trimmingCharacters(in: .whitespaces)).foregroundStyle(.secondary) }
             }
-        }.font(.subheadline)
+        }.font(.subheadline).frame(minHeight: 44)
     }
 }
 

@@ -2,6 +2,19 @@ import Foundation
 
 /// Native fallback and the bridge to the same play-result rules used by MacCat.
 enum PlaybackNormalization {
+    static func mediaValue(_ fields: [String: JSONValue]) -> JSONValue? {
+        if let value = ["url", "urls", "play_url", "link", "src", "m3u8"].compactMap({ fields[$0] }).first(where: {
+            $0.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                || $0.array?.isEmpty == false || $0.object?.isEmpty == false
+        }) { return value }
+        guard (fields["parse"]?.int ?? 0) == 0, (fields["jx"]?.int ?? 0) == 0,
+              let text = fields["playUrl"]?.string, let url = URLComponents(string: text),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false else { return nil }
+        if let last = url.queryItems?.last, ["url", "target", "link", "id", "page", "src"].contains(last.name.lowercased()),
+           (last.value ?? "").isEmpty { return nil }
+        return .string(text)
+    }
+
     static func payload(_ input: [String: JSONValue]) -> [String: JSONValue] {
         var value = input
         for _ in 0..<4 {
@@ -34,7 +47,7 @@ enum PlaybackNormalization {
         let threadCount: Int? = threadValues.lazy.compactMap { $0?.int }.first
         let sharedAudioValues: [JSONValue?] = [normalized?["audioUrl"], fields["audio"], fields["audioUrl"], fields["audio_url"], extra["audio"], extra["audio_url"]]
         let sharedAudio: String? = firstString(sharedAudioValues)
-        let format: String = firstString([fields["format"], extra["format"]]) ?? ""
+        let format = [fields["format"], extra["format"], fields["type"]].compactMap { $0?.string }.first { !$0.isEmpty && Int($0) == nil }
         let proxy: String? = firstString([normalized?["proxy"], fields["proxy"]])
         func resolve(_ text: String?) -> URL? {
             guard let text, !text.isEmpty else { return nil }
@@ -52,8 +65,19 @@ enum PlaybackNormalization {
             audioHeaders.merge(specificAudioHeaders) { _, new in new }
             let resolvedAddress: URL? = resolve(address)
             let pathExtension: String? = resolvedAddress.flatMap { $0.pathExtension.isEmpty ? nil : $0.pathExtension }
-            let inferredFormat: String = item["format"]?.string ?? pathExtension ?? format
-            let descriptor = PlaybackDescriptor(format: inferredFormat.lowercased(), audioURL: audio, audioHeaders: audioHeaders,
+            let itemFormat = [item["format"], item["type"]].compactMap { $0?.string }.first { !$0.isEmpty && Int($0) == nil }
+            let isParser = (fields["parse"]?.int == 1)
+            let declared: Bool
+            let selectedFormat: String
+            if case .bool(let explicit) = item["formatDeclared"] {
+                // Node already chose this exact quality and preserved whether its format was supplied.
+                declared = explicit
+                selectedFormat = item["format"]?.string ?? ""
+            } else {
+                declared = !isParser && (itemFormat != nil || format != nil)
+                selectedFormat = isParser ? "" : itemFormat ?? format ?? pathExtension ?? ""
+            }
+            let descriptor = PlaybackDescriptor(format: selectedFormat.lowercased(), formatDeclared: declared, audioURL: audio, audioHeaders: audioHeaders,
                 proxyURL: resolve(proxy), threadCount: threadCount.flatMap { $0 > 0 ? $0 : nil }, discPlaylist: normalized?["discPlaylist"]?.int,
                 requestJSON: requestJSON, resultJSON: resultJSON,
                 isLive: normalized?["isLive"] == .bool(true) || PlaybackSourceContext.isLive(route: "", fields: fields)
@@ -67,9 +91,7 @@ enum PlaybackNormalization {
                 return choice(index, item["name"]?.string ?? name, address, item)
             }
         }
-        let raw = ["url", "urls", "play_url", "link", "src", "m3u8"].compactMap { fields[$0] }.first {
-            $0.string?.isEmpty == false || $0.array?.isEmpty == false || $0.object?.isEmpty == false
-        }
+        let raw = mediaValue(fields)
         if let address = raw?.string { return [choice(0, name, address)] }
         if let object = raw?.object {
             if let address = object["url"]?.string ?? object["link"]?.string ?? object["src"]?.string {

@@ -261,6 +261,7 @@ public final class MangaSourceData: @unchecked Sendable {
         }
     }
     public func isSignedIn(_ key: String) -> Bool { value(key, "account") != nil }
+    public func reloadAfterBackup() { lock.withLock { cache.removeAll() } }
     public func remove(_ key: String) { lock.withLock { cache[key] = nil; try? FileManager.default.removeItem(at: file(key)) } }
 
     func snapshot(_ key: String) -> [String: Any] { lock.withLock { load(key) } }

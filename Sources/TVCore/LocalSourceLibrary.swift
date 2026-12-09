@@ -8,6 +8,10 @@ public enum LocalSourceGroup: String, Codable, Sendable, CaseIterable {
     public var title: String { self == .python ? "Python" : "订阅" }
 }
 
+public enum LocalSourceCatalogRestore: Sendable {
+    case reuse, migrate, reload
+}
+
 /// Portable identity addresses use a reserved host, never an app-container path.
 public struct LocalSourceRecord: Codable, Hashable, Identifiable, Sendable {
     public let id: String
@@ -21,6 +25,12 @@ public struct LocalSourceRecord: Codable, Hashable, Identifiable, Sendable {
     public let name: String
     public let importedAt: Date
     public let updatedAt: Date
+    public init(id: String, group: LocalSourceGroup, format: String, version: String, entry: String?, input: [URL],
+                bookmarks: [Data?]? = nil, name: String, importedAt: Date, updatedAt: Date) {
+        self.id = id; self.group = group; self.format = format; self.version = version; self.entry = entry
+        self.input = input; self.bookmarks = bookmarks; self.name = name
+        self.importedAt = importedAt; self.updatedAt = updatedAt
+    }
     public var address: URL { URL(string: "https://sources.yingxia.invalid/\(id)/subscription")! }
     public func directory(in root: URL) -> URL { root.appendingPathComponent("\(id)/versions/\(version)", isDirectory: true) }
     public func asset(_ name: String) -> URL {
@@ -178,10 +188,49 @@ public actor LocalSourceLibrary {
         try JSONEncoder().encode(saved).write(to: directory.appendingPathComponent("library.json"), options: .atomic)
         try? FileManager.default.removeItem(at: directory.appendingPathComponent(value.id))
     }
+    /// A saved bundle catalog already names immutable, versioned local assets.
+    /// Verify those assets before reusing it; opening the runtime here would run
+    /// every provider's startup/network work again on every application launch.
+    public func catalogRestorePolicy(address: String, cached: Subscription?) throws -> LocalSourceCatalogRestore {
+        guard let cached,
+              let record = try records().first(where: { $0.address.absoluteString == address }),
+              record.format == "bundle", cached.origin == record.address,
+              !cached.sites.isEmpty, cached.lives.isEmpty,
+              cached.sites.allSatisfy({ site in
+                  site.type == 3 && site.api == record.asset("index.js").absoluteString
+                      && site.raw["catPawOpen"]?.string?.hasPrefix("/spider/") == true
+                      && site.provenance == nil
+              }), storedVersionIsIntact(record) else { return .reload }
+        // Catalogs from before type 4 support may be missing routes. Keep their
+        // usable sources visible while one background migration fills them in.
+        // Existing /4 routes prove that migration already happened before this
+        // marker was introduced, so the first launch after this fix is fast too.
+        let current = cached.raw["yingxiaCatPawCatalogVersion"]?.int == 1
+            || cached.sites.contains { $0.raw["catPawOpen"]?.string?.hasSuffix("/4") == true }
+        return current ? .reuse : .migrate
+    }
+
     /// Rebuild derived source entries from the verified, app-owned version after an adapter update.
-    /// Restoring a source does not require access to its original document provider or remote URL.
+    /// Local copies stay self-contained. Link-only remote backups hydrate their
+    /// verified version on demand, preserving the source and profile identities.
     public func storedSubscription(address: String, http: HTTPClient) async throws -> Subscription {
         guard let record = try records().first(where: { $0.address.absoluteString == address }) else { throw failure("此设备没有接口文件，请重新导入") }
+        if !storedVersionIsIntact(record) {
+            guard !record.input.isEmpty, record.input.allSatisfy({ ["http", "https"].contains($0.scheme?.lowercased() ?? "") }) else {
+                throw failure("此设备没有完整接口文件，请重新导入备份或原文件")
+            }
+            var prepared = try await refresh(address: address, http: http)
+            prepared.replacingRecord = record
+            do {
+                let values = try await prepared.subscriptions(http: http)
+                guard let value = values.first else { throw failure("接口没有可用来源") }
+                try commit(prepared)
+                return value
+            } catch {
+                try? discard(prepared)
+                throw error
+            }
+        }
         let values = try await PreparedLocalSources(records: [record], directory: directory).subscriptions(http: http)
         guard let value = values.first else { throw failure("接口没有可用来源") }
         return value
@@ -258,8 +307,8 @@ public actor LocalSourceLibrary {
             }) else {
                 throw failure("请选择文件，不支持导入文件夹；多文件来源请压缩为 ZIP")
             }
-            if copiedBundleFiles, !Set(bundleMembers).isSubset(of: Set(inputs.map(\.lastPathComponent))) {
-                throw failure("请选择一个完整 ZIP，或同时选择 index.js、index.config.js 和各自的 MD5 配套文件")
+            if copiedBundleFiles, !Set(["index.js", "index.js.md5"]).isSubset(of: Set(inputs.map(\.lastPathComponent))) {
+                throw failure("请选择完整 ZIP，或同时选择 index.js 与 index.js.md5。带配置的接口还需选择 index.config.js 与其 MD5")
             }
         }
         if selectedInputs.count == 1, let file = selectedInputs.first, file.isFileURL,
@@ -267,7 +316,7 @@ public actor LocalSourceLibrary {
             guard let folder = containingFolder,
                   folder.resolvingSymlinksInPath().standardizedFileURL == file.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL,
                   (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-                throw failure("此接口需要多个文件，请将 index.js、index.config.js 和对应 MD5 一起压缩为 ZIP 后导入")
+                throw failure("请将 index.js 与其 MD5 压缩为 ZIP 后导入。带配置的接口还需包含 index.config.js 与其 MD5")
             }
             inputs = [folder]
         }
@@ -356,7 +405,7 @@ public actor LocalSourceLibrary {
                 } else if (try? input.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
                     files = try localFiles(input, python: false)
                 } else if ["js", "md5"].contains(input.pathExtension.lowercased()) {
-                    throw failure("本地接口包请导入包含 index.js、index.config.js 和对应 MD5 的 ZIP 文件")
+                    throw failure("请导入包含 index.js 与其 MD5 的 ZIP。带配置的接口还需包含 index.config.js 与其 MD5")
                 } else {
                     format = "tvbox"; files["subscription.json"] = try readLocal(input, max: 20_000_000)
                 }
@@ -371,24 +420,36 @@ public actor LocalSourceLibrary {
                     if base.lastPathComponent != "index.js" { base.appendPathComponent("index.js") }
                 }
                 let baseline = refreshingID.flatMap { id in previous.first { $0.id == id && $0.format == "bundle" } }
+                func sibling(_ name: String) -> URL {
+                    var parts = URLComponents(url: base, resolvingAgainstBaseURL: false)!
+                    parts.path = base.deletingLastPathComponent().appendingPathComponent(name).path
+                    return parts.url!
+                }
                 // Small checksums come first. Compare them against the actual saved
                 // script bytes, so unchanged bundles do not download or execute again.
-                for name in ["index.js.md5", "index.config.js.md5"] {
-                    var sibling = URLComponents(url: base, resolvingAgainstBaseURL: false)!
-                    sibling.path = base.deletingLastPathComponent().appendingPathComponent(name).path
-                    files[name] = try await remote(sibling.url!, http: http, max: 4096)
+                files["index.js.md5"] = try await remote(sibling("index.js.md5"), http: http, max: 4096)
+                var scripts = ["index.js"]
+                do {
+                    files["index.config.js.md5"] = try await remote(sibling("index.config.js.md5"), http: http, max: 4096)
+                    scripts.append("index.config.js")
+                } catch TVError.http(404) where !["index.config.js", "index.config.js.md5"].contains(input.lastPathComponent.lowercased()) {
+                    // Standalone bundles publish neither companion. A config without
+                    // its checksum is an incomplete upload and must not be installed.
+                    do {
+                        _ = try await remote(sibling("index.config.js"), http: http, max: 64 << 20)
+                        throw failure("缺少 index.config.js.md5，无法校验接口配置")
+                    } catch TVError.http(404) {}
                 }
-                var unchanged = baseline != nil
-                for name in ["index.js", "index.config.js"] {
+                let hadConfig = baseline.map { FileManager.default.fileExists(atPath: $0.directory(in: directory).appendingPathComponent("index.config.js").path) }
+                var unchanged = hadConfig == scripts.contains("index.config.js")
+                for name in scripts {
                     let expected = try Self.parseMD5(files[name + ".md5"]!, name: name)
                     if let baseline, let saved = try? Data(contentsOf: baseline.directory(in: directory).appendingPathComponent(name)),
                        Self.md5(saved) == expected {
                         files[name] = saved
                     } else {
                         unchanged = false
-                        var sibling = URLComponents(url: base, resolvingAgainstBaseURL: false)!
-                        sibling.path = base.deletingLastPathComponent().appendingPathComponent(name).path
-                        files[name] = try await remote(sibling.url!, http: http, max: 64 << 20)
+                        files[name] = try await remote(sibling(name), http: http, max: 64 << 20)
                     }
                 }
                 if unchanged, let baseline, storedVersionIsIntact(baseline) {
@@ -397,6 +458,7 @@ public actor LocalSourceLibrary {
             } else { format = "tvbox"; files["subscription.json"] = try await remote(input, http: http, max: 20_000_000) }
             if format == "bundle" {
                 for name in ["index.js", "index.config.js"] {
+                    if name == "index.config.js", files[name] == nil, files[name + ".md5"] == nil { continue }
                     guard let data = files[name], let checksum = files[name + ".md5"] else { throw failure("缺少 \(name) 或 \(name).md5，请重新选择完整接口 ZIP") }
                     let expected = try Self.parseMD5(checksum, name: name)
                     guard Self.md5(data) == expected else { throw failure("\(name) MD5 校验失败，保留原有版本") }
@@ -495,8 +557,10 @@ public actor LocalSourceLibrary {
         let hashes = hashValues.compactMapValues(\.string)
         guard hashes.count == hashValues.count,
               record.entry == nil || hashes[record.entry!] != nil else { return false }
-        if record.format == "bundle",
-           !["index.js", "index.config.js", "index.js.md5", "index.config.js.md5", "package.json"].allSatisfy({ hashes[$0] != nil }) { return false }
+        if record.format == "bundle" {
+            guard ["index.js", "index.js.md5", "package.json"].allSatisfy({ hashes[$0] != nil }),
+                  (hashes["index.config.js"] == nil) == (hashes["index.config.js.md5"] == nil) else { return false }
+        }
         if record.format == "tvbox", hashes["subscription.json"] == nil { return false }
         let signature = hashes.keys.sorted().map { $0 + "\0" + hashes[$0]! }.joined(separator: "\n")
         guard PluginChecksum.sha256(Data(signature.utf8)) == record.version else { return false }

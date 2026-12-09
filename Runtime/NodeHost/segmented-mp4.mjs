@@ -85,7 +85,7 @@ export async function segmentedMP4Index(address, headers, signal, duration) {
         && Math.abs(indexedDuration - knownDuration) > Math.max(0.1, Math.min(1, knownDuration * 0.001))) return null;
       const last = index.segments.at(-1).end + 1;
       if (!Number.isSafeInteger(total) || total <= 0 || last > total) return null;
-      if (last === total) return index;
+      if (last === total) return { ...index, total };
       const tailBytes = total - last;
       if (tailBytes > 64 * 1024 || consumed + tailBytes > maximumBytes) return null;
       // A global SIDX may be followed by an mfra index/free padding. Verify the
@@ -107,7 +107,7 @@ export async function segmentedMP4Index(address, headers, signal, duration) {
           if (!['mfra', 'free'].includes(type) || size < 8 || cursor + size > bytes.length) return null;
           cursor += size;
         }
-        return cursor === bytes.length ? index : null;
+        return cursor === bytes.length ? { ...index, total } : null;
       } finally { tail.release(); await tail.response.body?.cancel().catch(() => {}); }
     };
     const chunks = []; let length = 0, needed = prefixBytes;
@@ -115,14 +115,14 @@ export async function segmentedMP4Index(address, headers, signal, duration) {
       const part = Buffer.from(chunk).subarray(0, maximumBytes - length);
       chunks.push(part); length += part.length;
       if (length >= needed) {
-        const index = inspectSegmentedMP4(Buffer.concat(chunks));
+        const index = inspectSegmentedMP4(Buffer.concat(chunks), { includeRandomAccess: true });
         if (!index || index.segments) return await complete(index, length);
         needed = index.need;
         if (needed > maximumBytes) return null;
       }
       if (length === maximumBytes) break;
     }
-    const index = inspectSegmentedMP4(Buffer.concat(chunks));
+    const index = inspectSegmentedMP4(Buffer.concat(chunks), { includeRandomAccess: true });
     return await complete(index, length);
   } catch { signal?.throwIfAborted(); return null; }
   finally { clearTimeout(timer); controller.abort(); release?.(); }

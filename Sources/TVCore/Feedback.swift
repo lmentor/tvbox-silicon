@@ -154,9 +154,6 @@ public enum Feedback {
     public static func send(_ message: String, kind: Kind, attachments: [Attachment] = [], defaults: UserDefaults = .standard,
                             progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> Issue {
         let address = endpoint
-        #if DEBUG
-        throw Failure.failed
-        #endif
         var request = URLRequest(url: address, timeoutInterval: 30)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -262,9 +259,6 @@ public enum Feedback {
     public static func statuses(of numbers: [Int], defaults: UserDefaults = .standard) async throws -> [Int: Status] {
         guard !numbers.isEmpty else { return [:] }
         let base = endpoint
-        #if DEBUG
-        throw Failure.failed
-        #endif
         let issues = numbers.prefix(checked).map(String.init).joined(separator: ",")
         let address = base.appending(path: "replies").appending(queryItems: [URLQueryItem(name: "issues", value: issues)])
         let (data, response) = try await URLSession.shared.data(for: URLRequest(url: address, timeoutInterval: 20))

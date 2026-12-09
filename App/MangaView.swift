@@ -388,6 +388,7 @@ struct MangaSourceBrowse: View {
                     })).font(.subheadline).submitLabel(.search).autocorrectionDisabled().textInputAutocapitalization(.never)
                         .onSubmit {
                             guard let info, info.canSearch else { return }
+                            dismissAppKeyboard()
                             submitted = query.trimmingCharacters(in: .whitespacesAndNewlines)
                             options = MangaOptionRows.defaults(activeOptions(info))
                         }.disabled(info?.canSearch != true).accessibilityIdentifier("manga.search")
@@ -844,7 +845,12 @@ struct MangaSearchView: View {
             }
             .background { WithPerceptionTracking { Backdrop() } }
             .catalogSearchable(text: $query, prompt: L10n.text("Comic title or author"))
-            .onSubmit(of: .search) { submitted = query.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .onSubmit(of: .search) {
+                submitted = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                #if os(iOS)
+                dismissAppKeyboard()
+                #endif
+            }
             #if os(tvOS)
             // The tvOS keyboard has no return key that submits: search as the text settles.
             .task(id: query) {
@@ -881,14 +887,19 @@ private struct MangaSearchShelf: View {
                 }
             }
             .task(id: keyword) {
+                guard !Task.isCancelled else { return }
                 comics = nil; failure = nil
                 do {
                     let info = try await MangaRuntime.shared.info(source.key)
+                    try Task.checkCancellation()
                     guard info.canSearch else { comics = []; return }
                     let page = try await MangaRuntime.shared.search(source.key, keyword: keyword, options: info.searchArguments(MangaOptionRows.defaults(info.searchOptions)), cursor: nil)
+                    try Task.checkCancellation()
                     await MangaImages.shared.prepareCovers(source: source.key, urls: page.comics.map(\.cover))
+                    try Task.checkCancellation()
                     comics = page.comics
-                } catch { failure = error.mangaMessage }
+                } catch is CancellationError {
+                } catch { if !Task.isCancelled { failure = error.mangaMessage } }
             }
         }
     }

@@ -46,6 +46,7 @@ import TVCore
     @PerceptionIgnored private var nativeFingerprints: [String: String] = [:]
     @PerceptionIgnored private var generations: [String: UUID] = [:]
     @PerceptionIgnored private var removing: Set<String> = []
+    @PerceptionIgnored private var suspendedForBackup = false
 
     init(models: [LocalASRModel], store: LocalASRModelStore, catalogError: String? = nil) {
         self.models = models; self.store = store; self.catalogError = catalogError
@@ -59,6 +60,7 @@ import TVCore
     func state(_ model: LocalASRModel) -> State { states[model.id] ?? .missing }
     func resolve(_ model: LocalASRModel, force: Bool = false,
                  progress: LocalASRModelStore.Progress? = nil) async throws -> LocalASRModelStore.Installed {
+        guard !suspendedForBackup else { throw CancellationError() }
         guard !removing.contains(model.id) else { throw LocalASRModelStore.Failure.missing }
         let generation = generations[model.id]
         let installed = try await store.resolve(model, force: force, progress: progress)
@@ -67,11 +69,12 @@ import TVCore
         return installed
     }
     func markLoaded(_ model: LocalASRModel, installed: LocalASRModelStore.Installed) {
-        guard !removing.contains(model.id) else { return }
+        guard !suspendedForBackup, !removing.contains(model.id) else { return }
         nativeFingerprints[model.id] = installed.fingerprint
         if jobs[model.id] == nil { states[model.id] = .ready }
     }
     func refresh() async {
+        guard !suspendedForBackup else { return }
         // All checks are owned by this singleton. Cancelling a disappearing
         // page does not strand .checking, replace a download ticket, or rehash
         // every installed package each time the page renders.
@@ -85,7 +88,7 @@ import TVCore
         for check in checks { await check.value }
     }
     func download(_ model: LocalASRModel) {
-        guard jobs[model.id] == nil else { return }
+        guard !suspendedForBackup, jobs[model.id] == nil else { return }
         _ = begin(model, state: .downloading(0, model.bytes)) { ticket in
             try await self.store.install(model, progress: self.progress(model, ticket: ticket))
             try Task.checkCancellation()
@@ -94,7 +97,7 @@ import TVCore
         }
     }
     func verify(_ model: LocalASRModel) {
-        guard jobs[model.id] == nil else { return }
+        guard !suspendedForBackup, jobs[model.id] == nil else { return }
         _ = begin(model, state: .verifying(0, model.bytes)) { ticket in
             _ = try await self.resolve(model, force: true, progress: self.progress(model, ticket: ticket))
             return try await self.prepare(model)
@@ -106,7 +109,7 @@ import TVCore
         job.cancel()
     }
     func remove(_ model: LocalASRModel) {
-        guard jobs[model.id] == nil else { return }
+        guard !suspendedForBackup, jobs[model.id] == nil else { return }
         removing.insert(model.id); changed(model)
         _ = begin(model, state: .removing) { _ in
             defer { self.removing.remove(model.id) }
@@ -114,6 +117,35 @@ import TVCore
             try await self.store.remove(model)
             return .missing
         }
+    }
+    /// Drain staging writes and inference before the backup replaces model files.
+    /// This does not remove or download an installed package.
+    func prepareForBackupRestore() async {
+        suspendedForBackup = true
+        let pending = Array(jobs.values)
+        for model in models {
+            generations[model.id] = UUID()
+            NativeLocalSpeechRecognizer.unload(modelID: model.id)
+        }
+        pending.forEach { $0.cancel() }
+        for job in pending { await job.value }
+        for model in models { await NativeLocalSpeechRecognizer.unloadAndWait(modelID: model.id) }
+        nativeFingerprints.removeAll()
+    }
+    /// Read the restored packages locally. Hash them again even when a copied
+    /// file retained timestamps; the next inference loads a fresh native handle.
+    func reloadAfterBackup() async {
+        await prepareForBackupRestore()
+        states.removeAll(); notices.removeAll(); progressDates.removeAll()
+        tickets.removeAll(); progressOrder.removeAll(); removing.removeAll()
+        suspendedForBackup = false; revision = UUID()
+        let checks = models.map { model in
+            begin(model, state: .checking) { ticket in
+                _ = try await self.resolve(model, force: true, progress: self.progress(model, ticket: ticket))
+                return .downloaded
+            }
+        }
+        for check in checks { await check.value }
     }
     private func changed(_ model: LocalASRModel) {
         generations[model.id] = UUID(); revision = UUID(); nativeFingerprints[model.id] = nil

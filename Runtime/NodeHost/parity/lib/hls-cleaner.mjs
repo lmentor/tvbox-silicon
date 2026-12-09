@@ -148,7 +148,9 @@ function rebuild(parsed, removed, markers) {
 // complete-segment timeline, never a byte-rate estimate or a network probe.
 export function hlsCacheTimeline(content, sourceUrl) {
   const lines = String(content).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  if (!lines.includes('#EXT-X-ENDLIST') || lines.some(line => /^#EXT-X-(?:STREAM-INF|I-FRAME-STREAM-INF|MEDIA|DISCONTINUITY|PART|PART-INF|PRELOAD-HINT|DEFINE|SKIP|RENDITION-REPORT)(?::|$)/.test(line))) return null;
+  // FFmpeg's VOD seek coordinates accumulate EXTINF across discontinuities.
+  // The elementary-stream PTS may reset there, but the scrubber does not.
+  if (!lines.includes('#EXT-X-ENDLIST') || lines.some(line => /^#EXT-X-(?:STREAM-INF|I-FRAME-STREAM-INF|MEDIA|PART|PART-INF|PRELOAD-HINT|DEFINE|SKIP|RENDITION-REPORT)(?::|$)/.test(line))) return null;
   const parsed = mediaEntries(lines, sourceUrl);
   if (parsed.invalid || !parsed.entries.length) return null;
   let time = 0;

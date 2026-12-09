@@ -43,6 +43,8 @@ import requests
 import urllib3
 from base import spider as base
 from base.catalog import CatalogState, normalize_player, unresolved_direct_player
+from base.network import JSONStore, Net, StreamReader, track_http_deadline
+from base.youtube_sabr import for_source as youtube_sabr_proxy
 
 urllib3.disable_warnings()
 
@@ -94,10 +96,36 @@ class RequestStopped(BaseException):
 _requests_lock = threading.Lock()
 _requests = {}
 _cancelled_requests = {}
+_active_scopes = set()
+_source_threads = weakref.WeakSet()
+_thread_start = threading.Thread.start
+_backup_suspended = False
+_backup_generation = 0
+_backup_generation_initialized = False
+_backup_work = None
 
 
 def current_request():
     return getattr(_thread, 'request_scope', None)
+
+
+def source_thread_start(thread, *args, **kwargs):
+    """Keep raw source-owned threads visible to backup, without killing CPython threads."""
+    scope = current_request() or getattr(threading.current_thread(), '_yingxia_source_scope', None)
+    caller = sys._getframe(1).f_code.co_filename
+    if scope is not None and caller != __file__ and 'concurrent/futures/' not in caller and caller != threading.__file__:
+        thread._yingxia_source_scope = scope
+        with _requests_lock:
+            if _backup_suspended:
+                raise RequestStopped('request_cancelled')
+            _source_threads.add(thread)
+            # Thread.start returns after the child marks itself alive; backup
+            # cannot observe an admitted but not-yet-started profile writer.
+            return _thread_start(thread, *args, **kwargs)
+    return _thread_start(thread, *args, **kwargs)
+
+
+threading.Thread.start = source_thread_start
 
 
 def executor_submit(executor, function, /, *args, **kwargs):
@@ -117,6 +145,10 @@ def executor_submit(executor, function, /, *args, **kwargs):
         with scope.child_condition:
             scope.children -= 1
             scope.child_condition.notify_all()
+            finished = scope.children == 0 and getattr(scope, 'finished', False)
+        if finished:
+            with _requests_lock:
+                _active_scopes.discard(scope)
 
     def run():
         previous, previous_trace = current_request(), sys.gettrace()
@@ -154,6 +186,7 @@ def interrupt_body(body):
 
 class RequestScope:
     def __init__(self, request):
+        self.backup_generation = request.get('backupGeneration')
         self.id = str(request.get('request') or '')
         default = 25 if 'wd' in (request.get('params') or {}) else 140
         self.maximum_bytes = 8 * 1024 * 1024 if 'wd' in (request.get('params') or {}) else None
@@ -173,10 +206,15 @@ class RequestScope:
         self.timer.daemon = True
         folder = os.path.realpath(request.get('sourceDirectory') or os.path.dirname(request.get('script') or HERE))
         source = os.path.abspath(request.get('sourceDirectory') or os.path.dirname(request.get('script') or HERE))
-        modules = os.path.realpath(os.path.join(request.get('profile') or '', 'modules'))
-        self.source_folders = (folder + os.sep, source + os.sep, modules + os.sep)
+        modules = os.path.join(request.get('cache') or '', 'modules')
+        self.source_folders = (folder + os.sep, source + os.sep,
+                               os.path.realpath(modules) + os.sep, os.path.abspath(modules) + os.sep)
 
     def __enter__(self):
+        with _requests_lock:
+            if _backup_suspended or (self.backup_generation is not None and self.backup_generation != _backup_generation):
+                raise RequestStopped('request_cancelled')
+            _active_scopes.add(self)
         self.previous = current_request()
         self.previous_trace = sys.gettrace()
         _thread.request_scope = self
@@ -202,7 +240,12 @@ class RequestScope:
                 while self.children:
                     self.child_condition.wait(.05)
         self.timer.cancel()
+        with self.child_condition:
+            self.finished = True
+            children = self.children
         with _requests_lock:
+            if not children:
+                _active_scopes.discard(self)
             if _requests.get(self.id) is self:
                 _requests.pop(self.id, None)
         if self.event.is_set():
@@ -308,6 +351,7 @@ def sleep(seconds):
 
 
 def response_begin(response):
+    track_http_deadline(response, interrupt_body)
     scope = current_request()
     if scope:
         scope.track(response)
@@ -322,7 +366,7 @@ def response_begin(response):
 
 def bounded_response_read(response, original, amount=None):
     scope = getattr(response, '_yingxia_scope', None)
-    if scope is None or getattr(response, '_yingxia_reading', False):
+    if scope is None or scope.maximum_bytes is None or getattr(response, '_yingxia_reading', False):
         return original(response, amount)
     scope.check()
     remaining = scope.maximum_bytes - response._yingxia_read
@@ -689,6 +733,7 @@ class ProxyServer(ThreadingHTTPServer):
         self.active = 0
         self.last_activity = 0
         self.retiring = False
+        self.connections = set()
         super().__init__(address, handler)
 
     def process_request(self, request, address):
@@ -696,6 +741,7 @@ class ProxyServer(ThreadingHTTPServer):
             accepted = not self.retiring and self.capacity.acquire(blocking=False)
             if accepted:
                 self.active += 1
+                self.connections.add(request)
                 self.last_activity = time.monotonic()
         if not accepted:
             try:
@@ -709,20 +755,31 @@ class ProxyServer(ThreadingHTTPServer):
         try:
             super().process_request(request, address)
         except BaseException:
-            self.release_connection()
+            self.release_connection(request)
             raise
 
     def process_request_thread(self, request, address):
         try:
             super().process_request_thread(request, address)
         finally:
-            self.release_connection()
+            self.release_connection(request)
 
-    def release_connection(self):
+    def release_connection(self, request):
         with self.state_lock:
             self.active -= 1
+            self.connections.discard(request)
             self.last_activity = time.monotonic()
         self.capacity.release()
+
+    def stop_for_backup(self):
+        with self.state_lock:
+            self.retiring = True
+            connections = tuple(self.connections)
+        for connection in connections:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def in_use(self):
         with self.state_lock:
@@ -752,7 +809,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         sent = False
         finished = threading.Event()
         cancelled = threading.Event()
-        scope = RequestScope(dict(getattr(session, 'request', {}), timeoutSeconds=30))
+        scope = RequestScope(dict(getattr(session, 'request', {}), params={}, timeoutSeconds=30))
         scope.id = ''  # proxy connections are cancelled by their own playback socket
         scope.__enter__()
         monitor = None
@@ -954,7 +1011,12 @@ def invoke(method, args):
     """Legacy spiders omit trailing optional host arguments, including init()."""
     while args and not accepts(method, len(args)):
         args = args[:-1]
-    return method(*args)
+    result = method(*args)
+    if inspect.isawaitable(result):
+        if inspect.iscoroutine(result):
+            result.close()
+        raise TypeError('Python crawler entries must return synchronously')
+    return result
 
 
 def parsed(value):
@@ -982,7 +1044,12 @@ class Session:
         self.playback_owner = False
         self.runtime = base._Runtime()
         self.runtime.cache_file = os.path.join(self.profile, 'cache.json')
+        self.runtime.site_key = str(request.get('key') or '')
+        self.runtime.local = JSONStore(request.get('localStore') or os.path.join(self.profile, 'local.json'))
+        self.runtime.net = Net(JSONStore(os.path.join(self.cache, 'network-cache.json')))
         self.runtime.load_module = self.load_dependency
+        self.remote_modules = {}
+        self.declared_dependencies = set()
         if process_wide:
             base._runtime = self.runtime  # also for spiders the host never sees created
         self.server = None
@@ -998,26 +1065,63 @@ class Session:
             self.server = None
             if self.modules:
                 self.modules.close()
+            self.close_remote_modules()
+            self.runtime.net.close()
             raise
 
     def load_dependency(self, name):
-        """`Spider.loadModule(name)`: a sibling `<name>.py` of the spider, cached in the profile."""
+        """Load a sibling module using this source generation's cache."""
         if self.modules:
             return self.modules.load(name)
-        if name in sys.modules:
-            return sys.modules[name]
         if not re.fullmatch(r'[\w.-]{1,80}', name):
             raise ValueError('Invalid module name: ' + name)
-        folder = os.path.join(self.profile, 'modules')
+        if name in self.remote_modules:
+            return self.remote_modules[name]
+        folder = os.path.join(self.cache, 'modules')
         os.makedirs(folder, exist_ok=True)
         address = urljoin(self.request['api'], name + '.py')
         path = os.path.join(folder, sha256(address.encode()).hexdigest() + '.py')
         if not os.path.exists(path):
             response = requests.get(address, headers={'User-Agent': 'Mozilla/5.0'}, timeout=20)
             response.raise_for_status()
-            with open(path, 'wb') as stream:
-                stream.write(response.content)
-        return load_source(name, path)
+            temporary = path + f'.{threading.get_ident()}.tmp'
+            try:
+                with open(temporary, 'wb') as stream:
+                    stream.write(response.content)
+                os.replace(temporary, path)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+        qualified = self.remote_module_name(address)
+        try:
+            module = load_source(qualified, path, self.import_dependency)
+        except BaseException:
+            sys.modules.pop(qualified, None)
+            raise
+        self.remote_modules[name] = module
+        return module
+
+    def remote_module_name(self, address):
+        identity = self.cache + '\0' + address
+        return 'tvbox_spider_' + sha256(identity.encode()).hexdigest()[:24]
+
+    def import_dependency(self, name, globals=None, locals=None, fromlist=(), level=0):
+        if not level and name in self.declared_dependencies:
+            if name in self.remote_modules:
+                return self.remote_modules[name]
+            address = urljoin(self.request['api'], name + '.py')
+            qualified = self.remote_module_name(address)
+            if qualified in sys.modules:
+                return sys.modules[qualified]  # A declared helper can import another declared helper.
+            return self.load_dependency(name)
+        return builtins.__import__(name, globals, locals, fromlist, level)
+
+    def close_remote_modules(self):
+        for module in self.remote_modules.values():
+            sys.modules.pop(module.__name__, None)
+        self.remote_modules.clear()
+        if not self.modules:
+            sys.modules.pop(self.remote_module_name(self.request['api']), None)
 
     def start_proxy(self):
         self.server = ProxyServer(('127.0.0.1', 0), type('SourceProxyHandler', (ProxyHandler,), {'session': self}))
@@ -1104,44 +1208,85 @@ class Session:
 
     def initialize(self):
         request = self.request
-        module = self.modules.entry(request['script']) if self.modules else load_source('tvbox_spider_' + sha256(request['api'].encode()).hexdigest()[:16], request['script'])
+        module = self.modules.entry(request['script']) if self.modules else load_source(
+            self.remote_module_name(request['api']), request['script'], self.import_dependency)
         factory = getattr(module, 'createSpider', None)
         if not callable(factory):
             factory = getattr(module, 'Spider', None)
         if not callable(factory):
             raise RuntimeError('The script defines no Spider class or createSpider()')
-        instance = factory()
+        token = base._constructing.set(self.runtime)
+        try:
+            instance = invoke(factory, [])
+        finally:
+            base._constructing.reset(token)
         if instance is None or inspect.isclass(instance):
             raise RuntimeError('The spider entry must return a content instance')
         instance._tvbox_runtime = self.runtime
+        if not isinstance(instance, base.Spider):
+            for name in ('runtime', 'net', 'local'):
+                if not hasattr(instance, name):
+                    setattr(instance, name, self.runtime if name == 'runtime' else getattr(self.runtime, name))
         setup = getattr(instance, '_host_setup', None)
         if callable(setup):
             invoke(setup, [self.runtime.proxy_url])
         extension = request.get('ext') or ''
+        if not isinstance(extension, str):
+            extension = json.dumps(extension, ensure_ascii=False, allow_nan=False)
         if not extension:
             extension = dict(parse_qsl(urlsplit(request['api']).query)).get('extend', '')
         instance.extend = extension
         dependence = getattr(instance, 'getDependence', None)
-        for name in (dependence() if callable(dependence) else []) or []:
-            self.load_dependency(str(name))
+        declared = [str(name) for name in ((invoke(dependence, []) if callable(dependence) else []) or [])]
+        self.declared_dependencies.update(declared)
+        for name in declared:
+            self.load_dependency(name)
         initialize = getattr(instance, 'init', None)
         if callable(initialize):
             invoke(initialize, [extension])
         return instance
 
     def proxy_response(self, path, request_headers=None):
-        """Call the spider's localProxy and normalize its [status, mime, body, headers?, base64?] result."""
+        """Dispatch the current proxy entry or the legacy localProxy entry."""
         params = dict(parse_qsl(urlsplit(path).query, keep_blank_values=True))
-        params['headers'] = dict(request_headers or {})
-        incoming_range = next((value for key, value in params['headers'].items() if key.lower() == 'range'), None)
-        if incoming_range:
-            params['range'] = params['Range'] = incoming_range
-        result = list(self.spider.localProxy(params) or [])
+        proxy = getattr(self.spider, 'proxy', None)
+        current = callable(proxy) and getattr(proxy, '__func__', None) is not base.Spider.proxy
+        if current:
+            params.setdefault('do', 'py')
+            params.setdefault('siteKey', self.runtime.site_key)
+            params.update(request_headers or {})
+            result = invoke(proxy, [params])
+            if not isinstance(result, (list, tuple)) or len(result) < 3:
+                raise TypeError('proxy must return [status, mime, body, headers?]')
+            if type(result[0]) is not int or not 100 <= result[0] <= 599 or not isinstance(result[1], str):
+                raise TypeError('proxy requires an integer HTTP status and a string MIME type')
+            if len(result) > 3 and result[3] is not None and not isinstance(result[3], dict):
+                raise TypeError('proxy headers must be a dictionary or None')
+        else:
+            params['headers'] = dict(request_headers or {})
+            incoming_range = next((value for key, value in params['headers'].items() if key.lower() == 'range'), None)
+            if incoming_range:
+                params['range'] = params['Range'] = incoming_range
+            legacy = getattr(self.spider, 'localProxy', None)
+            if params.get('type') in ('sabr_mpd', 'sabr') and callable(legacy):
+                with self.cache_lock:
+                    if not hasattr(self, 'sabr_proxy'):
+                        self.sabr_proxy = youtube_sabr_proxy(self.spider,
+                            getattr(self, 'request', {}).get('script'),
+                            lambda: current_request().check() if current_request() else None)
+                result = self.sabr_proxy.dispatch(params, legacy) if self.sabr_proxy else invoke(legacy, [params])
+            else:
+                result = invoke(legacy, [params]) if callable(legacy) else None
+            result = list(result or [])
         status = int(result[0]) if result else 404
         mime = str(result[1]) if len(result) > 1 and result[1] else 'application/octet-stream'
         body = result[2] if len(result) > 2 else b''
         headers = result[3] if len(result) > 3 and isinstance(result[3], dict) else {}
-        if len(result) > 4 and result[4] == 1 and isinstance(body, str):
+        if current:
+            headers = {key: ', '.join(value) if isinstance(value, (tuple, list)) else value
+                       for key, value in headers.items()
+                       if key.lower() not in ('content-length', 'transfer-encoding')}
+        elif len(result) > 4 and result[4] == 1 and isinstance(body, str):
             import base64
             body = base64.b64decode(body.split('base64,', 1)[-1])
         if isinstance(body, requests.Response):
@@ -1172,7 +1317,12 @@ class Session:
             stream = body
             try:
                 pieces, length = [], 0
-                chunks = stream.iter_content(64 * 1024) if isinstance(stream, requests.Response) else ProxyHandler.chunks(stream)
+                if isinstance(stream, StreamReader):
+                    chunks = stream.decoded_chunks()
+                elif isinstance(stream, requests.Response):
+                    chunks = stream.iter_content(64 * 1024)
+                else:
+                    chunks = ProxyHandler.chunks(stream)
                 for chunk in chunks:
                     length += len(chunk)
                     if length > 2 * 1024 * 1024:
@@ -1197,14 +1347,19 @@ class Session:
         record_failure(None)
         if 'play' in params:
             flag = params.get('flag') or ''
-            result = normalize_player(parsed(spider.playerContent(flag, params['play'], [])))
+            vip_flags = params.get('vipFlags', [])
+            if not isinstance(vip_flags, list):
+                vip_flags = json.loads(vip_flags)
+            if not isinstance(vip_flags, list):
+                raise TypeError('vipFlags must be a list')
+            result = normalize_player(parsed(invoke(spider.playerContent, [flag, params['play'], vip_flags])))
             if unresolved_direct_player(result):
                 for candidate, address in self.catalog.alternatives(flag, params['play']):
                     scope = current_request()
                     if scope:
                         scope.check()
                     try:
-                        alternate = normalize_player(parsed(spider.playerContent(candidate, address, [])))
+                        alternate = normalize_player(parsed(invoke(spider.playerContent, [candidate, address, vip_flags])))
                     except Exception:
                         continue
                     if isinstance(alternate, dict) and alternate.get('url') and not unresolved_direct_player(alternate):
@@ -1213,20 +1368,28 @@ class Session:
                 else:
                     result = dict(result, url='', msg='当前线路未返回可播放地址，请选择其他线路。')
         elif 'ids' in params:
-            result = spider.detailContent([params['ids']])
+            ids = params['ids']
+            result = invoke(spider.detailContent, [ids if isinstance(ids, list) else [ids]])
         elif 'wd' in params:
-            page = params.get('pg') or '1'
+            page = params.get('pg', '1')
             paged = getattr(spider, 'searchContentPage', None)
             # The host base delegates with three arguments; a legacy two-argument override
             # needs direct invocation. Explicit source searchContentPage always wins.
             method = paged if callable(paged) and getattr(paged, '__func__', None) is not base.Spider.searchContentPage else spider.searchContent
-            result = invoke(method, [params['wd'], False, page])
+            result = invoke(method, [params['wd'], params.get('quick') in (True, 'true', '1'), page])
         elif 't' in params:
-            result = spider.categoryContent(params['t'], params.get('pg') or '1', True, json.loads(params.get('filters') or '{}'))
+            filters = params.get('filters') or {}
+            if isinstance(filters, str):
+                filters = json.loads(filters)
+            if not isinstance(filters, dict):
+                raise TypeError('Category filters must be a dictionary')
+            filter_enabled = params.get('filter', True) in (True, 'true', '1')
+            result = invoke(spider.categoryContent, [params['t'], params.get('pg', '1'), filter_enabled, filters])
         else:
-            result = parsed(invoke(spider.homeContent, [True]))
+            filter_enabled = params.get('filter', True) in (True, 'true', '1')
+            result = parsed(invoke(spider.homeContent, [filter_enabled]))
             if not result.get('list'):
-                videos = parsed(spider.homeVideoContent())
+                videos = parsed(invoke(spider.homeVideoContent, []))
                 if videos.get('list'):
                     result['list'] = videos['list']
         if result is None or result == '' or result == {}:
@@ -1241,7 +1404,7 @@ class Session:
         normalized = self.proxy_values(result)
         if 'play' in params and self.runtime.proxy_url.split('?', 1)[0] in json.dumps(normalized, ensure_ascii=False):
             self.playback_until = time.monotonic() + 45
-        text = json.dumps(normalized, ensure_ascii=False)
+        text = json.dumps(normalized, ensure_ascii=False, allow_nan=False)
         if 'wd' in params and (scope := current_request()): scope.check_bytes(len(text.encode('utf-8')))
         return {'result': text}
 
@@ -1249,8 +1412,12 @@ class Session:
         if self.closed:
             return
         self.closed = True
+        if getattr(self, 'sabr_proxy', None):
+            self.sabr_proxy.close()
         try:
-            self.spider.destroy()
+            destroy = getattr(self.spider, 'destroy', None)
+            if callable(destroy):
+                invoke(destroy, [])
         except (Exception, SystemExit, RequestStopped) as error:
             log('PY_DESTROY_FAILED', error)
         if self.server:
@@ -1259,9 +1426,8 @@ class Session:
             self.server = None
         if self.modules:
             self.modules.close()
-        else:
-            name = 'tvbox_spider_' + sha256(self.request['api'].encode()).hexdigest()[:16]
-            sys.modules.pop(name, None)
+        self.close_remote_modules()
+        self.runtime.net.close()
         self.cached_response = (None, None)
         self.spider = None
 
@@ -1279,6 +1445,70 @@ _slots_lock = threading.Lock()
 _uses = 0
 MAX_SESSIONS = 8
 MAX_SESSION_SLOTS = 16  # temporary overlap of requests and proxies must also stay finite
+
+
+def prepare_backup(timeout=20, generation=None):
+    """Fail closed until requests, proxies and source child threads really leave their profiles."""
+    global _backup_suspended, _backup_generation, _backup_generation_initialized, _backup_work
+    with _requests_lock:
+        _backup_suspended = True
+        _backup_generation_initialized = True
+        if generation is not None:
+            _backup_generation = int(generation)
+            _backup_generation_initialized = True
+        if _backup_work is None:
+            work = {'done': threading.Event(), 'error': None}
+            _backup_work = work
+            def retire():
+                try:
+                    while True:
+                        with _requests_lock:
+                            scopes = tuple(_active_scopes)
+                            threads = tuple(_source_threads)
+                        for scope in scopes:
+                            scope.stop('request_cancelled')
+                        with _slots_lock:
+                            slots = tuple(_slots.values())
+                            sessions = tuple(slot.session for slot in slots if slot.session)
+                            busy = any(slot.users for slot in slots)
+                        for session in sessions:
+                            if session.server:
+                                session.server.stop_for_backup()
+                                busy = busy or session.server.active > 0
+                        if not scopes and not busy and not any(thread.is_alive() for thread in threads):
+                            break
+                        time.sleep(.01)
+                    # Session.destroy may itself call native code; the command
+                    # below keeps its deadline and never reports safety early.
+                    for session in sessions:
+                        _thread.request_scope = RequestScope(session.request)
+                        try:
+                            session.close()
+                        finally:
+                            _thread.request_scope = None
+                    with _slots_lock:
+                        _slots.clear()
+                except BaseException as error:
+                    work['error'] = str(error)
+                finally:
+                    work['done'].set()
+            threading.Thread(target=retire, daemon=True, name='python-backup-retire').start()
+        work = _backup_work
+    if not work['done'].wait(min(20, max(.01, float(timeout)))):
+        raise RuntimeError('Python 来源仍有运行任务，尚未开始恢复备份，请稍后重试。')
+    if work['error']:
+        raise RuntimeError('Python 来源退出失败：' + work['error'])
+    return {'prepared': True}
+
+
+def resume_backup():
+    global _backup_suspended, _backup_work
+    with _requests_lock:
+        if _backup_work is not None and not _backup_work['done'].is_set():
+            raise RuntimeError('Python 来源仍在结束任务，请稍后重试。')
+        _backup_work = None
+        _backup_suspended = False
+    return {'resumed': True}
 
 
 def playback_pin(address, pinned):
@@ -1314,18 +1544,28 @@ def handle(text):
     """One request from the app (iOS and tvOS): `session` names the source's spider, opened on first use
     from `script`, `cache`, `profile`, `api`, `key` and `ext`, and `params` is the TVBox call. Answers like
     `responses/<id>.json`. Requests for different sources run side by side."""
-    global _shared, _uses
+    global _shared, _uses, _backup_generation, _backup_generation_initialized
     _shared = False
     try:
         request = json.loads(text)
-        if request.get('validatePython') is not None:
-            return json.dumps(validate_python(request['validatePython']), ensure_ascii=False)
         if request.get('command'):
             if request['command'] == 'cancel':
                 cancel_request(str(request.get('request') or ''))
             elif request['command'] == 'playbackPin':
                 return json.dumps({'pinned': playback_pin(request.get('url'), request.get('pinned'))})
+            elif request['command'] == 'backupPrepare':
+                return json.dumps(prepare_backup(request.get('timeoutSeconds', 20), request.get('backupGeneration')))
+            elif request['command'] == 'backupResume':
+                return json.dumps(resume_backup())
             return '{}'
+        with _requests_lock:
+            if not _backup_suspended and not _backup_generation_initialized and request.get('backupGeneration') is not None:
+                _backup_generation = request['backupGeneration']
+                _backup_generation_initialized = True
+            if _backup_suspended or (request.get('backupGeneration') is not None and request['backupGeneration'] != _backup_generation):
+                raise RequestStopped('request_cancelled')
+        if request.get('validatePython') is not None:
+            return json.dumps(validate_python(request['validatePython']), ensure_ascii=False)
         with RequestScope(request) as scope:
             scope.check()
             key = str(request['session'])

@@ -181,6 +181,7 @@ export class DashCache {
   }
   async snapshot(context, signal) {
     if (context.loading) return context.loading;
+    const revision = context.owner.cacheRevision;
     context.loading = (async () => {
       let remote;
       try {
@@ -197,8 +198,9 @@ export class DashCache {
         context.effectiveHeaders = remote.scopedHeaders || remote.headers;
         context.effectiveURL = remote.url;
         const manifest = this.rewrite(context, original, remote.url);
-        context.snapshot = { manifest, preview: this.markPreview(manifest) };
-        return context.snapshot;
+        const snapshot = { manifest, preview: this.markPreview(manifest), revision };
+        if (context.owner.enabled && context.owner.cacheRevision === revision) context.snapshot = snapshot;
+        return snapshot;
       } catch (error) {
         signal.throwIfAborted();
         context.fallback = true; context.owner.nativeFallback = true; context.routes.clear(); context.routeKeys.clear(); return null;
@@ -233,8 +235,9 @@ export class DashCache {
       const onClose = () => { if (!response.writableEnded) disconnected.abort(); }; response.once('close', onClose);
       const signal = AbortSignal.any([context.owner.controller.signal, disconnected.signal]);
       try {
-        if (preview && (!context.owner.enabled || !context.snapshot)) { response.writeHead(504).end(); return true; }
-        const snapshot = context.snapshot || (!context.fallback ? await this.snapshot(context, signal) : null);
+        const saved = context.owner.enabled && context.snapshot?.revision === context.owner.cacheRevision ? context.snapshot : null;
+        if (preview && !saved) { response.writeHead(504).end(); return true; }
+        const snapshot = saved || (!context.fallback ? await this.snapshot(context, signal) : null);
         if (!snapshot) { response.writeHead(preview ? 504 : 307, preview ? {} : { Location: context.address, 'Cache-Control': 'no-store' }).end(); return true; }
         const manifest = preview ? snapshot.preview : snapshot.manifest;
         response.writeHead(200, { 'Content-Type': 'application/dash+xml', 'Content-Length': Buffer.byteLength(manifest), 'Cache-Control': 'no-store' });

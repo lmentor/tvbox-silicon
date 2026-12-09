@@ -1,7 +1,8 @@
 import Foundation
 
 /// Shared by the SwiftUI app and core errors. Source keys are readable English.
-/// Follows Apple's per-app language selection; explicit languages do not mutate global preferences.
+/// Production follows Apple's per-app language selection; explicit languages are
+/// useful for previews and tests and do not mutate global preferences.
 public enum L10n {
     public static let supportedLanguages = ["en", "zh-Hans", "zh-Hant", "ja"]
 

@@ -28,11 +28,12 @@ struct LocalDanmakuAPISettings: View {
                 TextField("API 名称", text: $model.name).accessibilityIdentifier("settings.danmaku.api.name")
                 TextField("HTTP / HTTPS API 地址", text: $model.address).keyboardType(.URL)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .submitLabel(.done).onSubmit(save)
                     .accessibilityIdentifier("settings.danmaku.api.address")
                 HStack {
                     Button("取消") { model.cancelEditing() }
                     Spacer()
-                    Button("保存 API") { model.save() }.settingsButton(prominent: true)
+                    Button("保存 API", action: save).settingsButton(prominent: true)
                         .accessibilityIdentifier("settings.danmaku.api.save")
                 }.buttonStyle(.borderless)
             } else {
@@ -43,5 +44,12 @@ struct LocalDanmakuAPISettings: View {
             Text("自动匹配只使用已启用的 API，按列表顺序尝试。支持 Dandanplay 兼容的搜索、分集与弹幕协议。")
                 .font(.caption).foregroundStyle(.secondary)
         }
+        .onReceive(NotificationCenter.default.publisher(for: LocalBackupReload.changed)) { note in
+            if LocalBackupReload.includes(note, [.danmaku]) { model = LocalDanmakuAPISettingsModel() }
+        }
+    }
+
+    private func save() {
+        if model.save() { dismissAppKeyboard() }
     }
 }

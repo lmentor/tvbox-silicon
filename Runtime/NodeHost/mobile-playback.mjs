@@ -1,5 +1,4 @@
 import { normalizePlayResult, normalizeHeaders } from './parity/lib/playback.mjs';
-import { prepareBilibiliDash } from './parity/lib/bilibili-media.mjs';
 
 // Keep the desktop normalizer intact. Mobile additionally carries companion
 // track headers and the source's transport hints through the native boundary.
@@ -16,7 +15,13 @@ function payload(input) {
       if (typeof candidate === 'string') {
         try { candidate = JSON.parse(candidate); } catch { continue; }
       }
-      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) { nested = candidate; break; }
+      if (Array.isArray(candidate) && candidate.length) {
+        const urls = candidate.every(item => item && typeof item === 'object' &&
+          ['url', 'urls', 'play_url', 'playUrl', 'link', 'src', 'm3u8'].some(key => item[key] !== undefined));
+        nested = urls || typeof candidate[0] !== 'object' ? { url: value.url ?? candidate } : candidate[0];
+        break;
+      }
+      if (candidate && typeof candidate === 'object') { nested = candidate; break; }
     }
     if (!nested) break;
     // Remove consumed outer wrappers before merging: inner wrapper fields are
@@ -26,6 +31,23 @@ function payload(input) {
     value = { ...outer, ...nested };
   }
   return value || {};
+}
+
+// Keep the source worker available between /play and the player's first read.
+// Sources can return one URL, name/URL pairs, named qualities or separate audio.
+export function usesBundlePlayback(input, ports) {
+  const result = payload(input);
+  const addresses = ['url', 'urls', 'play_url', 'playUrl', 'link', 'src', 'm3u8', 'audio', 'audioUrl', 'audio_url'];
+  function owned(value) {
+    if (Array.isArray(value)) return value.some(owned);
+    if (value && typeof value === 'object') {
+      const keys = addresses.filter(key => Object.hasOwn(value, key));
+      return keys.length ? keys.some(key => owned(value[key])) : Object.values(value).some(item => typeof item === 'string' && owned(item));
+    }
+    if (typeof value !== 'string' || !/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):/i.test(value)) return false;
+    try { return ports.includes(Number(new URL(value).port)); } catch { return false; }
+  }
+  return addresses.some(key => owned(result[key])) || ['audio', 'audioUrl', 'audio_url'].some(key => owned(result.extra?.[key]));
 }
 
 export async function normalizeMobilePlayback(params, signal) {
@@ -40,26 +62,12 @@ export async function normalizeMobilePlayback(params, signal) {
   // The subscription's live route is known before an extensionless HTTP/FLV
   // dispatcher can enter playback.prepare and its finite-file cache.
   if (params.isLive === true || params.request?.isLive === true) session.isLive = true;
-  const resolve = value => {
-    if (!value) return '';
-    const text = String(value).replace(/js2p:\/\/_WEB_/gi, baseURL || '');
-    try { return new URL(text, baseURL).href; } catch { return ''; }
-  };
-  const candidates = [raw.url, raw.urls, raw.play_url, raw.link, raw.src, raw.m3u8].find(x => x != null && x !== '' && (!Array.isArray(x) || x.length));
-  const objects = Array.isArray(candidates) ? candidates.filter(x => x && typeof x === 'object') : candidates && typeof candidates === 'object' ? [candidates] : [];
-  const sharedAudio = resolve(raw.audio || raw.audioUrl || raw.audio_url || extra.audio || extra.audioUrl || extra.audio_url);
-  session.qualities = session.qualities.map((quality, index) => {
-    const item = objects[index] || {};
-    const audioUrl = quality.audioUrl || resolve(item.audio || item.audioUrl || item.audio_url) || sharedAudio;
-    const audioHeaders = { ...quality.headers, ...normalizeHeaders(raw.audioHeaders || raw.audio_header || extra.audioHeaders),
-      ...normalizeHeaders(item.audioHeaders || item.audio_header) };
-    return { ...quality, audioUrl, audioHeaders };
-  });
-  session.audioUrl = sharedAudio || session.audioUrl;
+  const audioHeaders = normalizeHeaders(raw.audioHeaders || raw.audio_header || extra.audioHeaders);
+  session.qualities = session.qualities.map(quality => ({ ...quality, audioUrl: quality.audioUrl || session.audioUrl,
+    audioHeaders: { ...quality.headers, ...audioHeaders, ...quality.audioHeaders } }));
   const threads = Number(raw.threads ?? raw.thread ?? raw.threadCount ?? extra.threads ?? extra.thread);
   session.threadCount = Number.isSafeInteger(threads) && threads > 0 ? threads : null;
   session.proxy = typeof raw.proxy === 'string' ? raw.proxy : typeof extra.proxy === 'string' ? extra.proxy : '';
-  await prepareBilibiliDash(session, baseURL, { signal });
   signal?.throwIfAborted();
   return session;
 }

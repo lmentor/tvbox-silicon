@@ -18,6 +18,7 @@ struct LocalGlassButtonStyle: ButtonStyle {
     var wrapsLabel = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -43,6 +44,8 @@ struct LocalGlassButtonStyle: ButtonStyle {
             }
             .contentShape(shape)
             .opacity(enabled ? (configuration.isPressed ? 0.80 : 1) : 0.46)
+            .scaleEffect(configuration.isPressed && enabled && !reduceMotion ? 0.97 : 1)
+            .animation(reduceMotion ? .appFade(duration: 0.1) : .appPress(pressed: configuration.isPressed), value: configuration.isPressed)
     }
 }
 

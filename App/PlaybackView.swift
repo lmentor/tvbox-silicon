@@ -1298,7 +1298,7 @@ extension PlaybackSession {
             let owner = UUID().uuidString.lowercased()
             let original = prepared.url
             let hls = original.pathExtension.lowercased() == "m3u8"
-            let cacheEnabled = UserDefaults.standard.object(forKey: "local.videoCache.enabled") as? Bool ?? true
+            let cacheEnabled = UserDefaults.standard.bool(forKey: "local.videoCache.enabled")
             let adEnabled = UserDefaults.standard.object(forKey: "local.hlsAdClean") as? Bool ?? true
             if hls && adEnabled || !hls && cacheEnabled && !isLive {
                 do {

@@ -117,7 +117,10 @@ enum SearchScheduler {
                        onResult: @escaping @Sendable (SearchSourceResult) async -> Void) async {
         guard !sites.isEmpty, !Task.isCancelled else { return }
         let maximum = min(Self.maximumConcurrent, max(1, maximumConcurrent))
-        await withTaskGroup(of: (Lane, SearchSourceResult).self) { group in
+        // The callback owns publication. Task-group completion needs only the lane;
+        // returning the entire response also retains already-published payloads while
+        // paced admission is filling the first batch or waiting for runtime capacity.
+        await withTaskGroup(of: Lane.self) { group in
             var queued = sites.map { (lane($0), $0) }
             var running: [Lane: Int] = [:]
             var active = 0
@@ -142,12 +145,12 @@ enum SearchScheduler {
                         else { result = await operation(site) }
                         await admission.release(sourceLane)
                         if !Task.isCancelled { await onResult(result) }
-                        return (sourceLane, result)
+                        return sourceLane
                     }
                 }
             }
             await fill(maximum)
-            for await (sourceLane, _) in group {
+            for await sourceLane in group {
                 running[sourceLane, default: 0] -= 1; active -= 1
                 guard !Task.isCancelled else { group.cancelAll(); break }
                 await fill(1)

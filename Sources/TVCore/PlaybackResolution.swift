@@ -25,6 +25,9 @@ public struct PlaybackChoice: Identifiable, Sendable {
 }
 
 public struct PlaybackPlan: Sendable {
+    /// In-memory source request for refreshing a live signed URL. It is not a
+    /// saved media address and does not change history or backup serialization.
+    var sourceEpisode: Episode?
     public let choices: [PlaybackChoice]
     public let headers: [String: String]
     public let group: String

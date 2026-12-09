@@ -17,6 +17,12 @@ public struct TMDBServiceSettings: Codable, Equatable, Sendable {
     public var proxyUsername: String
     public var proxyPassword: String
     private static let key = "local.tmdb.custom.v1"
+    private struct DecodedSnapshot {
+        let data: Data?
+        let value: TMDBServiceSettings
+    }
+    private static let decodeLock = NSLock()
+    nonisolated(unsafe) private static var decodedSnapshot: DecodedSnapshot?
     public static let changed = Notification.Name("LocalTMDBConfigurationChanged")
     public static var identity: String { load().serviceIdentity }
     public var serviceIdentity: String {
@@ -71,7 +77,16 @@ public struct TMDBServiceSettings: Codable, Equatable, Sendable {
                     proxyUsername: trim(proxyUsername), proxyPassword: proxyPassword)
     }
     public static func load(defaults: UserDefaults = .standard) -> Self {
-        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? Self()
+        // Read current bytes even after a backup/direct defaults replacement.
+        // One bounded slot avoids repeated decoding during poster/layout reads;
+        // it holds only the latest observed value, with no per-suite history.
+        let data = defaults.data(forKey: key)
+        return decodeLock.withLock {
+            if let snapshot = decodedSnapshot, snapshot.data == data { return snapshot.value }
+            let value = data.flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? Self()
+            decodedSnapshot = (data?.count ?? 0) <= 64 * 1024 ? DecodedSnapshot(data: data, value: value) : nil
+            return value
+        }
     }
     public func save(defaults: UserDefaults = .standard) throws {
         let value = cleaned
@@ -82,10 +97,12 @@ public struct TMDBServiceSettings: Codable, Equatable, Sendable {
         }
         guard !value.apiKey.contains(where: { $0.isNewline }), !value.token.contains(where: { $0.isNewline }) else { throw URLError(.badURL) }
         defaults.set(try JSONEncoder().encode(value), forKey: Self.key)
+        Self.decodeLock.withLock { Self.decodedSnapshot = nil }
         NotificationCenter.default.post(name: Self.changed, object: nil)
     }
     public static func clear(defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: key)
+        decodeLock.withLock { decodedSnapshot = nil }
         NotificationCenter.default.post(name: changed, object: nil)
     }
     static func webURL(_ value: String) throws -> URL {

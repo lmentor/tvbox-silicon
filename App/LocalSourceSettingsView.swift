@@ -80,7 +80,7 @@ struct LocalSourceSettingsView: View {
         WithPerceptionTracking {
             SettingsGroup(title: "添加\(group.title)", footer: group == .python
                 ? "本地可多选 Python 文件或 ZIP，选完后点“打开”；有依赖的脚本请一起压缩为 ZIP。逐个导入并显示结果，失败文件不影响其它文件。支持远程 Python、脚本 JSON 和 MD5 地址。文件导入后保存副本，修改后点该来源的“更新”选择新文件。Python 可同时启用多个，观看记录归入当前订阅。"
-                : "本地选择 JSON 或 ZIP 文件；多文件接口包请把 index.js、index.config.js 和对应 MD5 一起压缩为 ZIP。支持远程订阅和 MD5 地址。修改本地文件后点该订阅的“更新”选择新 ZIP、JSON，或同时选择 MD5 及其配套文件。同时只启用一个订阅，Python 来源可独立启用。") {
+                : "本地选择 JSON 或 ZIP 文件。接口包需包含 index.js 与其 MD5，如有 index.config.js，还需包含配置文件与其 MD5。支持远程订阅和 MD5 地址。修改本地文件后点该订阅的“更新”选择新 ZIP、JSON，或同时选择 MD5 及其配套文件。同时只启用一个订阅，Python 来源可独立启用。") {
                 TextField("名称（可选，留空自动生成）", text: $name)
                     .accessibilityLabel("来源名称")
                     .accessibilityIdentifier("sources.\(group.rawValue).name")
@@ -147,6 +147,7 @@ struct LocalSourceSettingsView: View {
     private func importAddress() {
         guard !store.importing, !preparingSelection,
               !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        dismissAppKeyboard()
         batchReport = nil
         Task {
             await store.importSourceAddresses(address, group: group, name: name)

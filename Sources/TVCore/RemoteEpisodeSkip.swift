@@ -12,8 +12,8 @@ public struct RemoteEpisodeSkipSegment: Codable, Equatable, Hashable, Sendable {
         guard ["opening", "ending"].contains(kind), duration.isFinite, duration > 0, start.isFinite, end.isFinite, start >= 0,
               end > start, end <= duration + 0.5, end - start < duration else { return false }
         if source == "手动" { return end - start <= 3600 }
-        return end - start > 1 && end - start <= 600 &&
-            (kind == "opening" ? start <= min(600, duration / 3) : kind == "ending" && start >= duration / 2)
+        return duration >= 120 && end - start > 1 && end - start <= 600 &&
+            (kind == "opening" ? start <= min(600, duration / 3) : start >= max(duration * 0.75, duration - 600))
     }
 }
 
@@ -48,30 +48,44 @@ public enum RemoteEpisodeSkipPlan {
     }
     public static func merging(local: [RemoteEpisodeSkipSegment], remote: [RemoteEpisodeSkipSegment], duration: Double) -> [RemoteEpisodeSkipSegment] {
         var result = local.filter { $0.isValid(duration: duration) }
+        let localKinds = Set(result.map(\.kind))
         for segment in remote {
-            guard !local.contains(where: { $0.kind == segment.kind }) else { continue }
+            guard !localKinds.contains(segment.kind) else { continue }
             append(segment, to: &result, duration: duration)
         }
         return result.sorted { $0.start < $1.start }
     }
     private static func append(_ segment: RemoteEpisodeSkipSegment, to result: inout [RemoteEpisodeSkipSegment], duration: Double) {
         guard segment.isValid(duration: duration), !result.contains(where: { $0.start < segment.end && segment.start < $0.end }),
-              result.reduce(segment.end - segment.start, { $0 + $1.end - $1.start }) < duration else { return }
+              result.reduce(segment.end - segment.start, { $0 + $1.end - $1.start }) <= duration * 0.4 else { return }
         result.append(segment)
     }
 }
 
 public struct RemoteEpisodeSkipPass: Sendable {
-    private var handled: Set<RemoteEpisodeSkipSegment> = []
+    // Provider labels and subsecond duration changes are not new intervals.
+    private var handled: [RemoteEpisodeSkipSegment] = []
+    private var replayPositions: [Double] = []
     public init() {}
+    public mutating func userSeek(to time: Double) {
+        guard time.isFinite, time >= 0 else { return }
+        // A plan can arrive after a seek. Remember the destination so it still
+        // cannot immediately skip the piece the viewer deliberately selected.
+        replayPositions.append(time)
+        if replayPositions.count > 32 { replayPositions.removeFirst() }
+    }
     public mutating func target(time: Double, duration: Double, playing: Bool, enabled: Bool, segments: [RemoteEpisodeSkipSegment]) -> Double? {
         guard enabled, playing, time.isFinite, time >= 0, duration.isFinite, time <= duration else { return nil }
-        for segment in segments where segment.isValid(duration: duration) && !handled.contains(segment) {
+        for segment in segments where segment.isValid(duration: duration) {
+            if handled.contains(where: { $0.kind == segment.kind && $0.start < segment.end + 1 && segment.start < $0.end + 1 }) { continue }
+            let target = min(segment.end, duration - 0.05)
             // A plan arriving after a segment must not revive it on a manual rewind.
-            if time >= segment.end - 0.05 { handled.insert(segment); continue }
+            if time >= target - 0.05 || replayPositions.contains(where: { $0 >= segment.start && $0 < segment.end }) {
+                handled.append(segment); continue
+            }
             guard time >= segment.start else { continue }
-            handled.insert(segment)
-            return min(segment.end, duration - 0.05)
+            handled.append(segment)
+            return target > time + 0.05 ? target : nil
         }
         return nil
     }

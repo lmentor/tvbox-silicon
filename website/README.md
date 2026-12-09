@@ -10,7 +10,7 @@ npm run typecheck
 npm run deploy     # build, then `wrangler deploy` (run `npx wrangler login` once first)
 ```
 
-The Worker is named `yingxia-website` in `wrangler.jsonc`. Replace the placeholder `yingxia.example.com` route with a hostname you own before deployment. For a separate site, also configure its public origin in `src/site.ts`, links in `src/components/controls.tsx`, and public feed metadata. Unknown paths get `public/404.html` with a 404 status (`not_found_handling: 404-page`).
+The Worker is named `yingxia-website` in `wrangler.jsonc` and serves https://yingxia.getmegaportal.com. Unknown paths get `public/404.html` with a 404 status (`not_found_handling: 404-page`).
 
 ## SEO and prerendering
 
@@ -35,7 +35,7 @@ The source repository (`REPO` in `src/components/controls.tsx`) is linked from t
 
 The page shows no real screenshots: the app's UI changes too often for captures to stay current. Every device on the page is an HTML mockup of the app (`src/components/mock-tv.tsx` for Apple TV, `mock-apple.tsx` for Mac, iPad and iPhone) under Apple's product bezels from [Apple Design Resources](https://developer.apple.com/design/resources/).
 
-- `public/devices/{tv,mac,ipad,iphone}.webp` are the bezels with transparent screens. `Device.tsx` records where each screen sits in its image; the mockup is laid out in points of the real screen (`--pt`), so it scales with the image.
+- `public/devices/{tv,mac,ipad,iphone}.webp` are the bezels with transparent screens, exported by `build/website-shots/frames.sh` (not in git). `Device.tsx` records where each screen sits in its image; the mockup is laid out in points of the real screen (`--pt`), so it scales with the image.
 - UI labels follow the app's own strings (`mock-i18n.ts`); titles, sources and categories stay in Chinese, as a TVBox subscription serves them.
 - Posters and the live preview are CC0 or public-domain photos in `public/film/`, listed in `public/film/SOURCES.txt`. Titles are made up.
 - When the app's UI changes in a way worth showing, edit the mockup markup and styles; there is nothing to recapture.

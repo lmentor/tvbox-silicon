@@ -13,6 +13,8 @@ import TVCore
         Task { @MainActor in
             _ = await history.flushPersistence()
             if let playerHistory, playerHistory !== history { _ = await playerHistory.flushPersistence() }
+            _ = await NovelLibrary.flushPersistence()
+            _ = await MangaLibrary.flushPersistence()
             lease.end()
         }
     }

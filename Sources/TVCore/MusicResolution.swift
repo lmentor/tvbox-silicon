@@ -199,10 +199,38 @@ public struct MusicProber: Sendable {
 public enum AVFoundationMusicInspector {
     @Sendable public static func inspect(_ stream: ResolvedMusicStream) async throws -> MusicProbeResult {
         let asset = AVURLAsset(url: stream.url, options: stream.headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": stream.headers])
-        guard try await asset.load(.isPlayable) else { throw MusicProviderError.unsupportedFormat("not playable here") }
+        // A task-group timeout waits for its canceled children to finish. AVAsset's
+        // asynchronous property loads do not stop merely because the Swift task
+        // was canceled; a stalled route could therefore hold the resolver open.
+        return try await withTaskCancellationHandler {
+            do {
+                try Task.checkCancellation()
+                let result = try await inspect(asset)
+                try Task.checkCancellation()
+                return result
+            } catch {
+                // AVFoundation reports cancelLoading as an NSError. Keep a
+                // superseded selection from being counted as a broken channel.
+                try Task.checkCancellation()
+                throw error
+            }
+        } onCancel: {
+            asset.cancelLoading()
+        }
+    }
+
+    private static func inspect(_ asset: AVURLAsset) async throws -> MusicProbeResult {
+        let playable = try await asset.load(.isPlayable)
+        try Task.checkCancellation()
+        guard playable else { throw MusicProviderError.unsupportedFormat("not playable here") }
         let duration = try await asset.load(.duration)
-        guard let track = try await asset.loadTracks(withMediaType: .audio).first,
-              let description = try await track.load(.formatDescriptions).first else {
+        try Task.checkCancellation()
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        try Task.checkCancellation()
+        guard let track = tracks.first else { throw MusicProviderError.unsupportedFormat("no audio track") }
+        let descriptions = try await track.load(.formatDescriptions)
+        try Task.checkCancellation()
+        guard let description = descriptions.first else {
             throw MusicProviderError.unsupportedFormat("no audio track")
         }
         let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee
@@ -314,10 +342,14 @@ public struct MusicResolver: Sendable {
     }
 
     public func candidates(for track: MusicTrack) -> [MusicCandidate] {
-        let listed = Self.order.flatMap { platform, provider -> [MusicCandidate] in
+        let offered = Self.order.flatMap { platform, provider -> [MusicCandidate] in
             guard let songID = track.ids[platform], let resolver = providers[provider], resolver.platforms.contains(platform) else { return [] }
             return resolver.candidates(songID: songID, platform: platform)
         }
+        let listed = offered.enumerated().sorted {
+            let left = $0.element.sourcePriority ?? Int.max, right = $1.element.sourcePriority ?? Int.max
+            return left == right ? $0.offset < $1.offset : left < right
+        }.map(\.element)
         // A music extension's own song plays from what the extension gives; after the built-in channels when the
         // song was also found in a catalog.
         guard let songID = track.ids[.ext], providers[.extension]?.platforms.contains(.ext) == true else { return listed }
@@ -348,6 +380,10 @@ public struct MusicResolver: Sendable {
         }
         ranked.sort {
             if $0.cooling != $1.cooling { return !$0.cooling }
+            if $0.candidate.sourcePriority != nil || $1.candidate.sourcePriority != nil {
+                let left = $0.candidate.sourcePriority ?? Int.max, right = $1.candidate.sourcePriority ?? Int.max
+                if left != right { return left < right }
+            }
             if $0.success != $1.success { return ($0.success ?? .distantPast) > ($1.success ?? .distantPast) }
             return $0.index < $1.index
         }
@@ -357,6 +393,16 @@ public struct MusicResolver: Sendable {
         var attempts: [MusicAttempt] = [], found: [Found] = [], order = 0
         let winner: Found? = await withTaskGroup(of: (MusicCandidate, Result<(ResolvedMusicStream, MusicProbeResult), MusicProviderError>, Double).self) { group in
             var active = Set<MusicCandidate>()
+            func preferredWinner() -> Found? {
+                let valid = found.filter { item in
+                    (preference.wantsLossless ? item.probe.format.isLossless : !item.probe.format.isLossless)
+                        && item.probe.completeness != .preview
+                }
+                guard let best = valid.min(by: { ($0.candidate.sourcePriority ?? Int.max) < ($1.candidate.sourcePriority ?? Int.max) }) else { return nil }
+                let priority = best.candidate.sourcePriority ?? Int.max
+                let pending = Array(active) + queue
+                return pending.contains { !cooling.contains($0) && ($0.sourcePriority ?? Int.max) < priority } ? nil : best
+            }
             func launch() {
                 guard !queue.isEmpty, directDeadline.timeIntervalSinceNow > 0.1, !Task.isCancelled else { return }
                 if !found.isEmpty, let first = queue.first, cooling.contains(first) { return }
@@ -381,16 +427,14 @@ public struct MusicResolver: Sendable {
                     attempts.append(MusicAttempt(candidate: candidate, outcome: .playable(probe), seconds: seconds))
                     let item = Found(candidate: candidate, stream: stream, probe: probe, order: order); order += 1
                     found.append(item)
-                    let wanted = preference.wantsLossless ? probe.format.isLossless : !probe.format.isLossless
-                    if wanted && probe.completeness != .preview {
-                        group.cancelAll()
-                        // Losing requests were cancelled, not proven unusable. Preserve each
-                        // source identity once for an actual playback failure or manual choice.
-                        queue = ranked.map(\.candidate).filter(active.contains) + queue
-                        return item
-                    }
                 case .failure(let error):
                     attempts.append(MusicAttempt(candidate: candidate, outcome: .failed(error), seconds: seconds))
+                }
+                if let preferred = preferredWinner() {
+                    group.cancelAll()
+                    // Cancelled competitors remain available for actual playback failure or manual selection.
+                    queue = ranked.map(\.candidate).filter(active.contains) + queue
+                    return preferred
                 }
                 launch()
             }
@@ -466,13 +510,13 @@ public struct MusicResolver: Sendable {
             switch preference {
             case .losslessPreferred, .losslessOnly:
                 return [complete, format.isLossless ? 0 : 1,
-                        -(format.bitDepth ?? 0), -(format.sampleRate ?? 0), -(format.bitrate ?? 0), found.order]
+                        -(format.bitDepth ?? 0), -(format.sampleRate ?? 0), -(format.bitrate ?? 0), found.candidate.sourcePriority ?? Int.max, found.order]
             case .high:
                 return [complete, format.isLossless ? 1 : 0,
-                        -(format.bitrate ?? 0), -(format.sampleRate ?? 0), found.order]
+                        -(format.bitrate ?? 0), -(format.sampleRate ?? 0), found.candidate.sourcePriority ?? Int.max, found.order]
             case .standard:
                 // The lightest stream wins, and one whose rate the header stated beats an unknown one.
-                return [complete, format.isLossless ? 1 : 0, format.bitrate == nil ? 1 : 0, format.bitrate ?? 0, found.order]
+                return [complete, format.isLossless ? 1 : 0, format.bitrate == nil ? 1 : 0, format.bitrate ?? 0, found.candidate.sourcePriority ?? Int.max, found.order]
             }
         }
         return key(a).lexicographicallyPrecedes(key(b))

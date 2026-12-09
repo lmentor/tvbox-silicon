@@ -11,12 +11,25 @@ enum PlayerFontLibrary {
     struct FontFile: Identifiable { let url: URL, family: String; var id: String { url.lastPathComponent } }
     private static let lock = NSLock()
     nonisolated(unsafe) private static var registered = false
+    nonisolated(unsafe) private static var suspendedForBackup = false
     private static var directory: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("PlayerFonts", isDirectory: true) }
     static func ensureRegistered() {
         lock.withLock {
-            guard !registered else { return }; registered = true
+            guard !registered, !suspendedForBackup else { return }; registered = true
             for file in files { CTFontManagerRegisterFontsForURL(file.url as CFURL, .process, nil) }
         }
+    }
+    /// CoreText must release the old files before the migration replaces them.
+    static func prepareForBackupRestore() {
+        lock.withLock {
+            suspendedForBackup = true
+            for file in files { CTFontManagerUnregisterFontsForURL(file.url as CFURL, .process, nil) }
+            registered = false
+        }
+    }
+    static func reloadAfterBackup() {
+        lock.withLock { suspendedForBackup = false; registered = false }
+        ensureRegistered()
     }
     static var files: [FontFile] {
         let urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
@@ -120,6 +133,9 @@ struct PlayerFontPicker: View {
                 }
             }
         } cancelled: { issue = "已取消文件选择" }
+        .onReceive(NotificationCenter.default.publisher(for: LocalBackupReload.changed)) { note in
+            if LocalBackupReload.includes(note, [.settings, .onlineSubtitles, .danmaku]) { revision += 1; issue = nil }
+        }
     }
 }
 #endif

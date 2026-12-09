@@ -68,6 +68,7 @@ struct LocalAppNavigation: View {
     @State private var sourcePanelBlocksInput = false
     @State private var pickedSites: [AppSection: Site] = [:]
     @State private var manga = MangaStore.shared
+    @State private var novels = NovelStore.shared
     @State private var metadataRevision = TMDBServiceSettings.identity
     @State private var keyboardVisible = false
     @State private var dockHiddenByScroll = false
@@ -85,14 +86,18 @@ struct LocalAppNavigation: View {
     @AppStorage(LocalHomeAction.modeKey) private var homeAction = LocalHomeAction.previous
     @AppStorage(LocalHomeAction.fixedKey) private var fixedHomeData = Data()
     @AppStorage(LocalDockPreferences.history) private var showsHistory = true
+    @AppStorage(LocalDockPreferences.following) private var showsFollowing = true
     @AppStorage(LocalDockPreferences.live) private var showsLive = true
     @AppStorage(LocalDockPreferences.music) private var showsMusic = true
+    @AppStorage(LocalDockPreferences.reading) private var showsReading = true
     let page: (AppSection) -> AnyView
     private var entries: [AppSection] {
         var visible: [AppSection] = [.home]
         if showsHistory { visible.append(.history) }
+        if showsFollowing { visible.append(.following) }
         if showsLive { visible.append(.live) }
         if showsMusic { visible.append(.music) }
+        if showsReading && !novels.lists.isEmpty { visible.append(.novels) }
         visible.append(.settings)
         return visible
     }
@@ -177,7 +182,9 @@ struct LocalAppNavigation: View {
             .task(id: sourceRevision) { prepareHomeDestination(); synchronizeSources() }
             .appOnChange(of: manga.repositories.isEmpty) { _, empty in
                 if empty && current == .manga { selectSection(.home) }
-                if empty && sourcePanel == .manga { sourcePanel = .sites }
+            }
+            .appOnChange(of: novels.lists.isEmpty) { _, empty in
+                if empty && current == .novels { selectSection(.home) }
             }
             .appOnChange(of: store.section) { old, _ in
                 // This also covers navigation initiated by a page (for example
@@ -196,14 +203,13 @@ struct LocalAppNavigation: View {
             .onReceive(NotificationCenter.default.publisher(for: TMDBServiceSettings.changed)) { _ in
                 metadataRevision = TMDBServiceSettings.identity
             }
-            .localGlassDialog(isPresented: Binding(get: { sourcePanel != nil }, set: { if !$0 { sourcePanel = nil } }), title: "",
-                              maxWidth: 440, maxHeight: 520, layout: .sources,
-                              animated: false,
-                              onDismiss: { sourcePanelBlocksInput = false }) {
+            .localHomeSourceDialog(item: $sourcePanel, onDismiss: { sourcePanelBlocksInput = false }) { openedKind in
                 RouteStack {
                     WithPerceptionTracking {
-                        LocalHomeSourcePanel(initialKind: sourcePanel ?? .sites, pickedSites: pickedSites, homeSelected: current == .home,
-                                             mangaSelected: current == .manga, pick: select, home: selectHome, pickManga: selectManga)
+                        LocalHomeSourcePanel(initialKind: openedKind, pickedSites: pickedSites,
+                                             homeSelected: current == .home || (!dockSelected(.home) && (previousHome == .home || openedKind == .html)),
+                                             mangaSelected: openedKind == .manga, telegramSelected: openedKind == .telegram,
+                                             pick: select, home: selectHome, pickManga: selectManga, pickTelegram: selectTelegram)
                     }
                 }
                 .environment(store)
@@ -217,14 +223,17 @@ struct LocalAppNavigation: View {
     }
 
     private func stackIdentity(_ section: AppSection) -> String {
+        if section == .telegram { return "telegram|" + (store.telegramChannelID ?? "all") }
         if section == .manga {
             return "manga|" + (manga.currentSource?.key ?? "") + "|" + (manga.currentSource?.revision ?? "")
         }
         guard section == .sites || section == .python, let site = pickedSites[section] else {
             return section == .home || section == .discover ? section.rawValue + "|" + metadataRevision + "|\(homeRevision)" : section.rawValue
         }
-        // Only the live stack uses this process-local hash. Persisted identity stays origin + original key.
-        return section.rawValue + "|" + site.key + "|\(site.hashValue)"
+        // Persisted selection stays origin + original key. The retained page must
+        // also change when that source's script or extension is replaced.
+        guard let config = store.subscription else { return section.rawValue + "|" + site.key }
+        return section.rawValue + "|" + LocalCatalogIdentity.key(site: site, origin: config.origin, jarURL: config.spiderURL)
     }
 
     @ViewBuilder private func sourcePage(_ section: AppSection) -> some View {
@@ -334,6 +343,14 @@ struct LocalAppNavigation: View {
         sourcePanel = nil
     }
 
+    private func selectTelegram(_ id: String?) {
+        store.cancelResume()
+        store.selectTelegramChannel(id)
+        visited.insert(.telegram)
+        rememberHome()
+        sourcePanel = nil
+    }
+
     private func homeTarget(for section: AppSection) -> LocalHomeActionTarget? {
         switch section {
         case .sites, .python:
@@ -345,6 +362,12 @@ struct LocalAppNavigation: View {
         case .manga:
             guard !manga.repositories.isEmpty, let source = manga.currentSource else { return nil }
             return .manga(key: source.key, title: source.name)
+        case .telegram:
+            if let id = store.telegramChannelID {
+                guard let record = TelegramLibrary.shared.records.first(where: { $0.id == id }) else { return nil }
+                return .telegram(id: id, title: record.title)
+            }
+            return .telegram(id: nil, title: "TG视频")
         default: return nil
         }
     }
@@ -357,7 +380,7 @@ struct LocalAppNavigation: View {
 
     private func homeDockTapped() {
         restoredDestination = true
-        let isHome = current == .home || current == .sites || current == .python || current == .manga
+        let isHome = current == .home || current == .sites || current == .python || current == .manga || current == .telegram
         let remembered = previousHome ?? LocalHomeActionTarget.saved(forKey: LocalHomeAction.previousKey)
         guard let target = LocalHomeAction.destination(enabled: homeActionEnabled, mode: homeAction,
                                                        isHome: isHome, previous: remembered,
@@ -373,6 +396,9 @@ struct LocalAppNavigation: View {
     /// reload an HTML document. Selecting a different target updates only its owner.
     private func showHomeTarget(_ target: LocalHomeActionTarget) -> Bool {
         switch target {
+        case .telegram(let id, _):
+            if let id, !TelegramLibrary.shared.records.contains(where: { $0.id == id }) { return false }
+            selectTelegram(id)
         case .manga(let key, _):
             guard !manga.repositories.isEmpty, manga.sources.contains(where: { $0.key == key }),
                   manga.listedSources.contains(where: { $0.key == key }) else { return false }
@@ -409,7 +435,16 @@ struct LocalAppNavigation: View {
     private func openHomeSources() {
         restoredDestination = true
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        presentSources(current == .manga && !manga.repositories.isEmpty ? .manga : current == .python ? .python : htmlHomeSelected ? .html : .sites)
+        if let target = homeTarget(for: current) ?? (dockSelected(.home) ? nil : previousHome) {
+            presentSources(LocalHomeSourceKind(target))
+        } else {
+            switch current {
+            case .python: presentSources(.python)
+            case .manga where !manga.repositories.isEmpty: presentSources(.manga)
+            case .telegram: presentSources(.telegram)
+            default: presentSources(.sites)
+            }
+        }
     }
 
     private func presentSources(_ kind: LocalHomeSourceKind) {
@@ -475,15 +510,17 @@ struct LocalAppNavigation: View {
     }
 
     private func dockSelected(_ entry: AppSection) -> Bool {
-        current == entry || entry == .home && (current == .sites || current == .python || current == .manga)
+        current == entry || entry == .home && (current == .sites || current == .python || current == .manga || current == .telegram)
     }
 
     private func dockControl(_ entry: AppSection) -> LocalDockControl {
         let identifier = switch entry {
         case .home: "local.dock.home"
         case .history: "local.dock.history"
+        case .following: "local.dock.following"
         case .live: "local.dock.live"
         case .music: "local.dock.music"
+        case .novels: "local.dock.reading"
         case .search: "local.search"
         case .push: "local.push"
         default: "local.dock.settings"
@@ -508,7 +545,9 @@ struct LocalAppNavigation: View {
         switch entry {
         case .home: Color(light: Color(red: 0.04, green: 0.42, blue: 0.82), dark: Brand.cyan)
         case .history: Color(light: Color(red: 0.68, green: 0.36, blue: 0.02), dark: Brand.amber)
+        case .following: Color(light: Color(red: 0.48, green: 0.25, blue: 0.72), dark: Brand.indigo)
         case .music: Color(light: Color(red: 0.78, green: 0.18, blue: 0.34), dark: Brand.rose)
+        case .novels: Brand.teal
         case .settings: Color(light: Color(red: 0.36, green: 0.29, blue: 0.80), dark: Brand.indigo)
         default: Color(light: Color(red: 0.04, green: 0.46, blue: 0.44), dark: Brand.teal)
         }

@@ -9,7 +9,6 @@ import TVCore
 struct MusicNowPlayingScreen: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
-    @State private var tint = Color(white: 0.24)
     @State private var showsChannels = false
     @State private var showsQueue = false
     @State private var showsMore = false
@@ -51,10 +50,6 @@ struct MusicNowPlayingScreen: View {
             .foregroundStyle(.white).tint(.white)
             .background { WithPerceptionTracking { backdrop.ignoresSafeArea() } }
             .environment(\.colorScheme, .dark)
-            .task(id: music.track?.artwork) {
-                guard let url = music.track?.artwork, let color = await PosterPalette.average(url), !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 0.6)) { tint = color }
-            }
             .appOnChange(of: music.track == nil) { _, gone in if gone { dismiss() } }
             .accessibilityAction(.escape) { dismiss() }
             .musicMoreDialog(isPresented: $showsMore, showSleepTimer: { showsSleepTimer = true },
@@ -70,7 +65,7 @@ struct MusicNowPlayingScreen: View {
             .sheet(isPresented: $showsQueue) {
                 NavigationStack {
                     MusicUpNext().padding(.horizontal, 22)
-                        .navigationTitle(L10n.text("Up Next")).navigationBarTitleDisplayMode(.inline)
+                        .navigationTitle("播放列表").navigationBarTitleDisplayMode(.inline)
                         .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { showsQueue = false } } }
                         .background { WithPerceptionTracking { backdrop.ignoresSafeArea() } }
                 }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
@@ -80,16 +75,7 @@ struct MusicNowPlayingScreen: View {
     }
 
     private var backdrop: some View {
-        GeometryReader { geometry in
-            ZStack {
-                tint.blend(with: .black, by: 0.4)
-                PosterImage(url: store.music.track?.artwork, symbol: "music.note")
-                    .frame(width: geometry.size.width, height: geometry.size.height)
-                    .scaleEffect(1.06).blur(radius: 7)
-                LinearGradient(colors: [tint.blend(with: .black, by: 0.4).opacity(0.45), .black.opacity(0.73)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-            }.clipped()
-        }.allowsHitTesting(false).accessibilityHidden(true)
+        MusicNowPlayingBackdrop(url: store.music.track?.artwork)
     }
 
     private func topArtwork(_ music: MusicPlaybackSession, size: CGFloat, short: Bool) -> some View {
@@ -118,7 +104,7 @@ struct MusicNowPlayingScreen: View {
             Button { showsMore = true } label: {
                 Image(systemName: "ellipsis").font(.system(size: 17, weight: .semibold))
                     .frame(width: 44, height: 44).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel(L10n.text("More"))
+            }.buttonStyle(LiftButtonStyle(scalesOnPress: false)).accessibilityLabel(L10n.text("More"))
                 .accessibilityIdentifier("music.nowPlaying.more")
         }.frame(minHeight: 48)
     }
@@ -140,7 +126,7 @@ struct MusicNowPlayingScreen: View {
     }
     private func control(_ symbol: String, size: CGFloat, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: symbol).font(.system(size: size)).frame(width: 44, height: 44).contentShape(Rectangle()) }
-            .buttonStyle(.plain).accessibilityLabel(L10n.text(label))
+            .buttonStyle(LiftButtonStyle(scalesOnPress: false)).accessibilityLabel(L10n.text(label))
     }
     private var bottomBar: some View {
         HStack {

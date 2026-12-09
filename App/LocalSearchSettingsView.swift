@@ -16,7 +16,7 @@ struct LocalSearchSettingsView: View {
         _preferences = State(initialValue: preferences)
         _selectedGroup = State(initialValue: preferences.groups.first?.id)
     }
-    private var sites: [Site] { (config.sites + LocalSearchManga.sites).filter { $0.searchable && $0.canBrowse(jarURL: config.spiderURL) } }
+    private var sites: [Site] { (config.sites + LocalSearchManga.sites + TelegramSource.searchSites).filter { $0.searchable && $0.canBrowse(jarURL: config.spiderURL) } }
     private var visible: [Site] { sites.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query.trimmingCharacters(in: .whitespacesAndNewlines)) } }
     private var groupIndex: Int? { preferences.groups.firstIndex { $0.id == selectedGroup } }
     private func enabled(_ site: Site) -> Bool {
@@ -132,7 +132,14 @@ struct LocalSearchSettingsView: View {
                 }.listRowBackground(Color.clear)
                     .disabled(preferences.mode == .groups && groupIndex == nil)
             }
-            .appOnChange(of: preferences) { _, value in value.save(config: config); changed() }
+            .appOnChange(of: preferences) { _, value in
+                if value != LocalSearchPreferences.load(config: config) { value.save(config: config); changed() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: LocalBackupReload.changed)) { note in
+                guard LocalBackupReload.includes(note, [.globalSearch]) else { return }
+                preferences = LocalSearchPreferences.load(config: config)
+                selectedGroup = preferences.groups.first?.id
+            }
         }
     }
 }

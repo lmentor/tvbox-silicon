@@ -11,6 +11,7 @@ import UIKit
     let layer = AVSampleBufferDisplayLayer()
     let controller: AVPictureInPictureController
     private let sourceView = UIView()
+    private let sourceMask = CALayer()
     private weak var inlineHost: UIView?
     private weak var parkedFrom: UIView?
     private weak var engine: KSPlaybackEngine?
@@ -68,7 +69,23 @@ import UIKit
             sourceView.isUserInteractionEnabled = false
             view.insertSubview(sourceView, at: 0)
         }
+        // Keep the primed PiP frame inside the exact inline video aperture.
+        // Its bounded even-pixel buffer can have a slightly different aspect;
+        // fitting it to the whole host exposed an old frame beyond the primary
+        // picture's letterbox edges on iOS 16 (confirmed on a connected iPhone).
+        let picture = engine?.renderView
+        let aperture = picture?.superview === view ? picture!.convert(picture!.bounds, to: view) : view.bounds
+        guard aperture.origin.x.isFinite, aperture.origin.y.isFinite,
+              aperture.width.isFinite, aperture.height.isFinite,
+              aperture.width > 0, aperture.height > 0 else { return }
+        // Mask only the inline source view, not AVKit's sample-buffer layer.
+        // AVKit keeps the full source bounds/readiness, while the primed frame
+        // can never paint into the primary renderer's letterbox margins.
         sourceView.frame = view.bounds
+        sourceView.clipsToBounds = true
+        sourceMask.backgroundColor = UIColor.black.cgColor
+        sourceMask.frame = aperture
+        if sourceView.layer.mask !== sourceMask { sourceView.layer.mask = sourceMask }
         if layer.superlayer !== sourceView.layer {
             layer.removeFromSuperlayer()
             sourceView.layer.addSublayer(layer)
@@ -90,7 +107,7 @@ import UIKit
     func retainSource() {
         guard let inlineHost, let window = inlineHost.window,
               sourceView.superview === inlineHost else { return }
-        let frame = inlineHost.convert(inlineHost.bounds, to: window)
+        let frame = sourceView.convert(sourceView.bounds, to: window)
         guard frame.width.isFinite, frame.height.isFinite, frame.width > 0, frame.height > 0 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -256,6 +273,17 @@ import UIKit
         guard time.isFinite, rate.isFinite, let timebase = layer.controlTimebase else { return }
         CMTimebaseSetTime(timebase, time: CMTime(seconds: max(0, time), preferredTimescale: 60_000))
         CMTimebaseSetRate(timebase, rate: min(8, max(0, rate)))
+    }
+
+    func prepareForInputReplacement() {
+        // Keep AVKit's active controller and displayed composited picture.
+        // Release old decoder frames/cues and queued samples before a fresh
+        // input starts its own media timestamps at zero.
+        lastFrame = nil; lastTime = 0; lastPrimed = -Double.infinity
+        lastPausedRefresh = -Double.infinity; hasPresented = false
+        layer.flush()
+        subtitles.reset()
+        synchronizeClock(time: 0, rate: 0)
     }
 
     func reset() {

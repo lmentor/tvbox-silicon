@@ -9,6 +9,7 @@ struct LocalMangaSettingsView: View {
     @State private var store = MangaStore.shared
     @State private var address = ""
     @State private var importing = false
+    @State private var showsFile = false
     @State private var message: String?
     @State private var operation: Task<Void, Never>?
     @State private var operationID: UUID?
@@ -22,8 +23,11 @@ struct LocalMangaSettingsView: View {
                         .submitLabel(.go).onSubmit(importAddress)
                         .disabled(importing).accessibilityIdentifier("manga.subscription.address")
                     HStack {
-                        Button("使用 Venera 漫画订阅") { address = MangaSources.veneraRepository.absoluteString }
-                            .disabled(importing).accessibilityIdentifier("manga.subscription.venera")
+                        Button { showsFile = true } label: {
+                            Text("导入JSON文件").frame(minHeight: 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).foregroundStyle(systemAccent)
+                        .disabled(importing || showsFile).accessibilityIdentifier("manga.subscription.file")
                         Spacer()
                         if importing {
                             ProgressView()
@@ -64,6 +68,12 @@ struct LocalMangaSettingsView: View {
             }
             .onAppear { store.reloadSources() }
             .onDisappear { cancelImport() }
+            .localDocumentImporter(isPresented: $showsFile, kind: .subscriptionFile) { result in
+                switch result {
+                case .success(let selection): importFile(selection)
+                case .failure(let error): message = error.localizedDescription
+                }
+            } cancelled: { message = "已取消文件选择" }
         }
     }
 
@@ -74,6 +84,7 @@ struct LocalMangaSettingsView: View {
             message = "请输入有效的 HTTP 或 HTTPS 漫画订阅地址。"
             return
         }
+        dismissAppKeyboard()
         let id = UUID()
         operationID = id; importing = true; message = nil
         operation = Task { @MainActor in
@@ -96,6 +107,29 @@ struct LocalMangaSettingsView: View {
         operation?.cancel(); operation = nil; operationID = nil
         if importing { message = "已取消导入。" }
         importing = false
+    }
+
+    private func importFile(_ selection: LocalDocumentSelection) {
+        guard !importing else { selection.release(); return }
+        let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let origin = URL(string: value).flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") && $0.host?.isEmpty == false ? $0 : nil }
+        let id = UUID()
+        operationID = id; importing = true; message = nil
+        operation = Task { @MainActor in
+            defer { selection.release(); if operationID == id { importing = false; operation = nil; operationID = nil } }
+            do {
+                let data = try await selection.readData(maxBytes: MangaSources.maximumRepositoryFileBytes)
+                let url = try await store.importRepositoryFile(data, filename: selection.urls.first?.lastPathComponent ?? "漫画订阅.json", origin: origin)
+                guard !Task.isCancelled, operationID == id else { return }
+                let count = store.repositoryEntries[url.absoluteString]?.count ?? 0
+                let failures = store.repositoryErrors[url.absoluteString]?.count ?? 0
+                message = failures == 0 ? "已导入 JSON 文件并准备 \(count) 个漫画站点，可在首页弹窗的“漫画”中直接打开。"
+                    : "已导入 \(count) 个漫画站点，\(failures) 个站点准备失败。可在订阅详情中更新重试。"
+            } catch {
+                guard !Task.isCancelled, operationID == id else { return }
+                message = error.mangaMessage
+            }
+        }
     }
 }
 #endif

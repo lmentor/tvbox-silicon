@@ -44,6 +44,10 @@ struct EpisodeSkipSettingsView: View {
                                         .font(.footnote)
                                 }
                             }
+                            Text("自动核对 TheIntroDB、TheOtherDB 和 IntroDB。手动记录优先于章节，章节优先于在线结果；作品、季集或版本不明确时保留正片。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                            Text("手动拖回片头或片尾可重看；本次播放不会反复跳过同一片段。")
+                                .font(.footnote).foregroundStyle(.secondary)
                         }
                         #endif
                         Section(L10n.text("Intro ends at")) {

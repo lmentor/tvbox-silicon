@@ -101,8 +101,13 @@ struct GlobalSearchView: View {
     @FocusState private var inputFocused: Bool
     @State private var showFailures = false
     @State private var showsSearchSettings = false
-    /// The sources being searched right now, under the summary; folded away unless asked for.
+    /// Each search starts folded. Progress publications never change the viewer's choice.
+    #if os(iOS)
+    @State private var showsActivity = false
+    @AppStorage(LocalVideoLayout.searchKey) private var storedResultLayout = ""
+    #else
     @AppStorage("searchShowsActivity") private var showsActivity = false
+    #endif
     /// Whether the end of the results is on screen, so finished pages can ask for the next.
     @State private var endVisible = false
     @State private var restoringSearchPosition = true
@@ -120,7 +125,7 @@ struct GlobalSearchView: View {
     @State private var entering = false
     #endif
     private var model: SearchModel { store.searchModel }
-    private var searchConfig: Subscription? { store.subscription ?? LocalSearchManga.catalog }
+    private var searchConfig: Subscription? { store.subscription ?? LocalSearchManga.catalog ?? TelegramSource.searchCatalog }
     private var paginationActive: Bool {
         #if os(iOS)
         localPageActive
@@ -193,11 +198,15 @@ struct GlobalSearchView: View {
                     }
                 }
                 .navigationBarTitleDisplayMode(.inline)
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                    model.releaseCachedResources()
+                    MangaCoverCache.shared.removeAll()
+                }
                 .appOnChange(of: localPageActive) { _, active in
                     if active, let config = searchConfig {
                         model.resumeSuspended(config: config)
                         requestNextPage(config: config)
-                    } else { model.suspend() }
+                    } else { suspendSearch() }
                 }
                 #else
                 .toolbar { ToolbarItem(placement: .primaryAction) { searchSettingsButton } }
@@ -224,9 +233,24 @@ struct GlobalSearchView: View {
                         requestNextPage(config: config)
                     }
                 }
-                .onDisappear { endVisible = false; model.suspend() }
+                .onDisappear { endVisible = false; suspendSearch() }
+                .appOnChange(of: model.keyword) { _, _ in
+                    releaseSearchArtwork()
+                    #if os(iOS)
+                    showsActivity = false
+                    #endif
+                }
             #endif
         }
+    }
+
+    private func releaseSearchArtwork() {
+        PosterLoader.releaseSearchThumbnails()
+        MangaCoverCache.shared.releaseSearchThumbnails()
+    }
+    private func suspendSearch() {
+        model.suspend()
+        releaseSearchArtwork()
     }
 
     private var searchSettingsButton: some View {
@@ -253,15 +277,25 @@ struct GlobalSearchView: View {
     }
 
 
-    /// The search field is the system's, so the bar below it waits for a search.
-    private var showsHeader: Bool { !model.keyword.isEmpty }
+    /// Editing the next query must show title suggestions even when a previous
+    /// search has results. Keep that search intact until another query is submitted.
+    private var showsDiscovery: Bool {
+        #if os(iOS)
+        model.keyword.isEmpty || model.draft.trimmingCharacters(in: .whitespacesAndNewlines) != model.keyword
+        #else
+        model.keyword.isEmpty
+        #endif
+    }
+
+    /// Search progress and source controls belong to the submitted query.
+    private var showsHeader: Bool { !showsDiscovery }
 
     /// Result-bearing sources form a vertical list on phones and iPad split views too.
     @ViewBuilder private var searchResultLayout: some View {
         #if os(iOS)
         GeometryReader { geometry in
             WithPerceptionTracking {
-                let rail = !model.keyword.isEmpty && searchConfig != nil
+                let rail = !showsDiscovery && searchConfig != nil
                 let width = min(Layout.maxWidth, max(0, geometry.size.width))
                 let compact = width < 600
                 let railInset: CGFloat = compact ? 8 : Layout.gutter
@@ -298,6 +332,9 @@ struct GlobalSearchView: View {
             ScrollViewReader { reader in
                 WithPerceptionTracking {
                     searchResults(usesSiteRail: usesSiteRail, viewportWidth: viewportWidth).scrollPosition(id: $model.scrollID)
+                        .appOnChange(of: showsDiscovery) { _, showing in
+                            if showing { reader.scrollTo("search.top", anchor: .top) }
+                        }
                         .appOnChange(of: model.selectedSource) { _, _ in reader.scrollTo("search.top", anchor: .top) }
                         .appOnChange(of: model.selectedGroup) { _, _ in reader.scrollTo("search.top", anchor: .top) }
                         .appOnChange(of: model.keyword) { _, _ in reader.scrollTo("search.top", anchor: .top) }
@@ -322,6 +359,9 @@ struct GlobalSearchView: View {
                                     first.value.minY == second.value.minY ? first.value.minX < second.value.minX : first.value.minY < second.value.minY
                                 }?.key
                             if let visible, model.scrollID != visible { model.scrollID = visible }
+                        }
+                        .appOnChange(of: showsDiscovery) { _, showing in
+                            if showing { reader.scrollTo("search.top", anchor: .top) }
                         }
                         .appOnChange(of: model.selectedSource) { _, _ in
                             reader.scrollTo("search.top", anchor: .top)
@@ -348,7 +388,7 @@ struct GlobalSearchView: View {
                     }
                     #endif
                     if let config = searchConfig {
-                        if model.keyword.isEmpty {
+                        if showsDiscovery {
                             #if os(tvOS)
                             // Recent searches are on the keyboard's screen, with the suggestions.
                             Text(L10n.text("Search all available sources in your subscription.")).font(.body).foregroundStyle(.secondary)
@@ -505,14 +545,15 @@ struct GlobalSearchView: View {
     private func resultColumns(usesSiteRail: Bool, contentWidth: CGFloat? = nil) -> [GridItem] {
         #if os(iOS)
         if let contentWidth {
-            let minimum = listed ? 320 : Layout.posterMin
+            let minimum = listed ? 320 : resultLayout == .landscape ? max(160, Layout.posterMin) : Layout.posterMin
             let count = listed && usesSiteRail ? 1 : max(1, Int((contentWidth + Layout.gridSpacing) / (minimum + Layout.gridSpacing)))
             let cellWidth = max(0, (contentWidth - CGFloat(count - 1) * Layout.gridSpacing) / CGFloat(count))
             return Array(repeating: GridItem(.fixed(cellWidth), spacing: Layout.gridSpacing, alignment: .top), count: count)
         }
         if listed, usesSiteRail { return [GridItem(.flexible(minimum: 0), alignment: .top)] }
         if listed { return Self.rowColumns }
-        return [GridItem(.adaptive(minimum: Layout.posterMin), spacing: Layout.gridSpacing, alignment: .top)]
+        return [GridItem(.adaptive(minimum: resultLayout == .landscape ? max(160, Layout.posterMin) : Layout.posterMin),
+                         spacing: Layout.gridSpacing, alignment: .top)]
         #else
         return listed ? Self.rowColumns : Layout.posterColumns
         #endif
@@ -616,7 +657,6 @@ struct GlobalSearchView: View {
     private func searchHeader(_ config: Subscription) -> some View {
         #if os(iOS)
         return VStack(alignment: .leading, spacing: 10) {
-            searchSummary
             HStack(alignment: .center, spacing: 12) {
                 Text("“\(model.keyword)” 的搜索结果")
                     .font(.headline).lineLimit(1).truncationMode(.tail)
@@ -624,13 +664,15 @@ struct GlobalSearchView: View {
                     .accessibilityAddTraits(.isHeader)
                 searchActions(config)
             }
-            if model.total > 0 {
-                ProgressView(value: Double(model.completed), total: Double(max(model.total, 1)))
-                    .progressViewStyle(.linear).tint(Brand.accent)
-            }
-            if model.busy && showsActivity {
-                SearchActivityList(origin: config.origin, completed: model.completed, total: model.total, runStart: model.runStart,
-                                   showsSources: true)
+            if showsActivity {
+                searchSummary
+                if model.busy {
+                    SearchActivityList(origin: config.origin, completed: model.completed, total: model.total, runStart: model.runStart,
+                                       showsSources: true)
+                } else if model.total > 0 {
+                    ProgressView(value: Double(model.completed), total: Double(max(model.total, 1)))
+                        .progressViewStyle(.linear).tint(Brand.accent)
+                }
             }
         }
         .frame(maxWidth: Layout.maxWidth - Layout.gutter * 2)
@@ -755,20 +797,22 @@ struct GlobalSearchView: View {
         #if os(iOS)
         let unavailable = model.failures.count + model.paused.count
         return HStack(spacing: 4) {
-            searchIcon(symbol: showsList ? "square.grid.2x2" : "list.bullet",
-                       title: L10n.text(showsList ? "Show as Grid" : "Show as List"), id: "search.layout") {
-                withAnimation(.appSmooth(duration: 0.35)) { showsList.toggle() }
+            searchIcon(symbol: resultLayout.next.symbol,
+                       title: "切换为" + resultLayout.next.title, id: "search.layout") {
+                storedResultLayout = resultLayout.next.rawValue
             }
+            .accessibilityValue(resultLayout.title)
             searchIcon(symbol: model.busy ? "stop.fill" : "arrow.clockwise",
                        title: L10n.text(model.busy ? "Stop" : "Continue search"), id: "search.stop",
                        visible: model.busy || model.completed < model.total) {
                 if model.busy { model.stop() } else { model.resume(config: config) }
             }
             searchIcon(symbol: showsActivity ? "chevron.up" : "chevron.down",
-                       title: L10n.text(showsActivity ? "Hide Details" : "Show Details"), id: "search.activity",
-                       visible: model.busy) {
+                       title: showsActivity ? "收起搜索进度" : "展开搜索进度", id: "search.activity",
+                       visible: model.total > 0) {
                 withAnimation(.appSmooth(duration: 0.25)) { showsActivity.toggle() }
             }
+            .accessibilityValue(showsActivity ? "已展开" : "已收起")
             searchIcon(symbol: "exclamationmark.triangle.fill", title: L10n.text("%lld unavailable", unavailable),
                        id: "search.unavailable", visible: unavailable > 0, count: unavailable) { showFailures = true }
         }
@@ -886,10 +930,18 @@ struct GlobalSearchView: View {
     private var listed: Bool {
         #if os(tvOS)
         false
+        #elseif os(iOS)
+        resultLayout == .list
         #else
         showsList
         #endif
     }
+
+    #if os(iOS)
+    private var resultLayout: LocalVideoLayout {
+        .search(stored: storedResultLayout, legacyShowsList: showsList)
+    }
+    #endif
 
     /// Rows side by side where they fit: one column on a phone, two or three on an iPad or a Mac window.
     private static let rowColumns = [GridItem(.adaptive(minimum: 320), spacing: Layout.gridSpacing, alignment: .top)]
@@ -931,8 +983,13 @@ struct GlobalSearchView: View {
     private func searchPoster(_ item: SearchPoster) -> some View {
         #if os(iOS)
         return VStack(alignment: .leading, spacing: 4) {
-            if let comic = model.comic(for: item) { MangaCard(comic: comic) }
-            else { LocalSitePosterCard(video: item.video, landscape: false) }
+            if let comic = model.comic(for: item) {
+                MangaCard(comic: comic).environment(\.mangaLandscapePosters, resultLayout == .landscape)
+            }
+            else {
+                LocalSitePosterCard(video: item.video, landscape: resultLayout == .landscape,
+                                    sourceBadge: item.site.isTelegram ? item.site.name : nil)
+            }
             Text([item.video.year, SourceLabel(item.site.name).text].compactMap { $0 }.joined(separator: " · "))
                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
@@ -946,6 +1003,10 @@ struct GlobalSearchView: View {
     }
 
     private var idle: some View {
+        #if os(iOS)
+        GlobalSearchDiscoveryView(history: history, draft: model.draft, select: useHistory,
+                                  removeHistory: removeSearch, clearHistory: { historyData = Data() })
+        #else
         VStack(alignment: .leading, spacing: idleSpacing) {
             #if os(tvOS)
             Text(L10n.text("Search all available sources in your subscription.")).font(.body).foregroundStyle(.secondary)
@@ -1002,6 +1063,7 @@ struct GlobalSearchView: View {
             }
             #endif
         }
+        #endif
     }
 
     private var idleSpacing: CGFloat {
@@ -1119,6 +1181,12 @@ struct GlobalSearchView: View {
         guard !keyword.isEmpty else { return }
         rememberQuery(keyword)
         inputFocused = false
+        #if os(iOS)
+        showsActivity = false
+        // searchFocused is unavailable on iOS 16/17. Selecting a suggestion is
+        // also a submit action, so dismiss the native keyboard on those versions.
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        #endif
         #if os(tvOS)
         entering = false
         #endif
@@ -1144,24 +1212,36 @@ private struct SearchActivityList: View {
         WithPerceptionTracking {
             TimelineView(.periodic(from: .now, by: 0.5)) { timeline in
                 WithPerceptionTracking {
+                    #if os(iOS)
+                    let active = showsSources ? Array(PluginPreparation.active(origin: origin).prefix(limit)) : []
+                    #else
                     let active = Array(PluginPreparation.active(origin: origin).prefix(limit))
+                    #endif
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 14) {
+                        HStack(spacing: 8) {
                             #if os(tvOS)
                             SearchProgressBar(fraction: Double(completed) / Double(max(total, 1)))
                             #else
                             ProgressView(value: Double(completed), total: Double(max(total, 1)))
                                 .progressViewStyle(.linear).tint(Brand.accent)
+                                .frame(minWidth: 24)
                             #endif
-                            if let remaining = remaining(at: timeline.date) {
-                                Text(remaining).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                            HStack(spacing: 8) {
+                                if let remaining = remaining(at: timeline.date) {
+                                    Text(remaining).lineLimit(1).minimumScaleFactor(0.7)
+                                }
+                                if let runStart {
+                                    Text(Duration.seconds(max(0, Int(timeline.date.timeIntervalSince(runStart.date))))
+                                            .formatted(.time(pattern: .minuteSecond)))
+                                        .lineLimit(1).fixedSize()
+                                }
                             }
-                            if let runStart {
-                                Text(Duration.seconds(max(0, Int(timeline.date.timeIntervalSince(runStart.date))))
-                                        .formatted(.time(pattern: .minuteSecond)))
-                                    .foregroundStyle(.secondary).monospacedDigit().fixedSize()
-                            }
+                            #if os(iOS)
+                            .font(.caption)
+                            #endif
+                            .foregroundStyle(.secondary).monospacedDigit().layoutPriority(1)
                         }
+                        .accessibilityIdentifier("search.activity.progress")
                         if active.contains(where: { $0.snapshot.stage == .converting || $0.snapshot.converted > 0 }) {
                             Label(L10n.text("Preparing plugins for first use. Later searches are much faster."), systemImage: "hourglass")
                                 .foregroundStyle(.secondary)

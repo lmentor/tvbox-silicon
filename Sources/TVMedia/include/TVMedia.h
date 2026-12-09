@@ -2,10 +2,11 @@
 #define TVMEDIA_H
 
 #include <stdint.h>
+#include "TVSubtitles.h"
 
 /// Repackages a media file AVPlayer can't open (MKV, AVI, FLV, WMV, RMVB, ...) into fragmented MP4, one HLS
 /// segment at a time, with FFmpeg. Video and audio that Apple devices decode are copied as they are; only what
-/// they can't decode is converted. Times are microseconds of the file's own clock.
+/// they can't decode is converted. See Docs/mkv-playback-plan.md. Times are microseconds of the file's own clock.
 
 #ifdef __cplusplus
 extern "C" {
@@ -123,6 +124,15 @@ typedef int (*TVMProgressFunction)(void *context, int64_t position);
 int tvm_rewrap(TVMInput *input, const int *streams, int count, int dolbyVision, const char *path, void *context,
                TVMTextFunction text, TVMProgressFunction progress, char *error, int errorSize);
 
+/// A logical title with a definite size and an independent read-at callback. The caller keeps
+/// context and demuxer alive until the synchronous thumbnail/audio function returns.
+typedef struct {
+    void *context;
+    TVMReadFunction read;
+    int64_t size;
+    const char *demuxer;
+} TVMByteSource;
+
 /// A separately decoded scrub preview. Pixels are opaque RGBA in display orientation, with square pixels.
 /// Release them with tvm_thumbnail_free(), including when the caller no longer wants the result.
 typedef struct {
@@ -135,11 +145,15 @@ typedef struct {
 /// Opens its own input and decoder; never seeks or borrows a playing input. `headers` contains HTTP header
 /// lines separated by CRLF (or is NULL). Seeks near `seconds`, then decodes forward to that time. The result
 /// fits inside maxWidth/maxHeight (at most 640x640). Returns 0 on success or a negative FFmpeg error code.
-/// A request is bounded to 1.5 seconds, 24 MiB of input, 32 opened resources and 180 decoded frames. These limits
-/// include HLS child resources. `interrupted` is checked by both IO and the decode loop; its context stays
+/// Requests have a 1.5-second, 24 MiB budget, including HLS child resources. Finite MKV/MP4 files in the
+/// local read-only byte cache have a 3.5-second, 64 MiB and 480-frame budget. A high-frame-rate cached
+/// target at least three seconds past its indexed keyframe allows up to 5.5 seconds. Other requests allow
+/// 180 decoded frames. All requests allow at most 32 opened resources. IO and decode check `interrupted`; its context stays
 /// owned by the caller until this function returns. Unsupported/unseekable inputs may produce no preview.
 int tvm_thumbnail(const char *url, const char *headers, double seconds, int maxWidth, int maxHeight,
                   void *context, TVMInterruptFunction interrupted, TVMThumbnail *thumbnail);
+int tvm_thumbnail_source(const char *url, const char *headers, double seconds, int maxWidth, int maxHeight,
+                     void *context, TVMInterruptFunction interrupted, TVMThumbnail *out, const TVMByteSource *source, int isHLS);
 void tvm_thumbnail_free(TVMThumbnail *thumbnail);
 
 /// Independent speech sample from the selected FFmpeg audio stream (-1: best audio). Mono 16 kHz PCM S16LE,
@@ -148,6 +162,8 @@ void tvm_thumbnail_free(TVMThumbnail *thumbnail);
 typedef struct { uint8_t *bytes; int size; double position, duration; } TVMAudioSample;
 int tvm_audio_sample(const char *url, const char *headers, int stream, double seconds, double duration,
                      void *context, TVMInterruptFunction interrupted, TVMAudioSample *sample);
+int tvm_audio_sample_source(const char *url, const char *headers, int stream, double seconds, double duration,
+                     void *context, TVMInterruptFunction interrupted, TVMAudioSample *out, const TVMByteSource *source, int isHLS);
 void tvm_audio_free(TVMAudioSample *sample);
 
 #ifdef __cplusplus

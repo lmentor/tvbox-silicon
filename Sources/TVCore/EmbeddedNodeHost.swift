@@ -17,6 +17,8 @@ public actor EmbeddedNodeHost {
     private struct Control: Decodable { var port: Int?; var token: String?; var error: String? }
     private var control: Task<Control, Error>?
     private var relistening: Task<Control, Error>?
+    private var backupSuspended = false
+    private var backupGeneration = 0
     private let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 150
@@ -38,16 +40,22 @@ public actor EmbeddedNodeHost {
 
     /// Portable MacCat services share the existing in-process Node and authenticated loopback channel.
     public func mediaService(_ method: String, params: [String: JSONValue] = [:], operationID: String = UUID().uuidString) async throws -> JSONValue {
+        let generation = backupGeneration
+        try checkBackupGeneration(generation)
         guard Self.available else { throw TVError.unsupported("此安装包缺少媒体服务运行库") }
-        let input: [String: JSONValue] = ["service": .string(method), "params": .object(params), "operationId": .string(operationID)]
+        let input: [String: JSONValue] = ["service": .string(method), "params": .object(params), "operationId": .string(operationID),
+                                         "backupGeneration": .number(Double(generation))]
         let body = try JSONEncoder().encode(input)
         let control = try await start()
+        try checkBackupGeneration(generation)
         let serviceTimeout: TimeInterval = method == "playback.prepare" ? 8 : method == "playback.release" ? 3 : 150
         let answer: Data
         do { answer = try await sendSource(body, to: control, operationID: operationID, timeout: serviceTimeout) }
         catch let error as URLError where error.code == .cannotConnectToHost || error.code == .networkConnectionLost {
             try Task.checkCancellation()
-            answer = try await sendSource(body, to: try await relisten(after: control), operationID: UUID().uuidString, timeout: serviceTimeout)
+            let fresh = try await relisten(after: control)
+            try checkBackupGeneration(generation)
+            answer = try await sendSource(body, to: fresh, operationID: UUID().uuidString, timeout: serviceTimeout)
         }
         try Task.checkCancellation()
         let envelope = try JSONDecoder().decode([String: JSONValue].self, from: answer)
@@ -56,23 +64,33 @@ public actor EmbeddedNodeHost {
     }
 
     public func request(site: Site, bundleURL: URL, params: [String: String], http: HTTPClient, origin: URL) async throws -> [String: JSONValue] {
+        let generation = backupGeneration
+        try checkBackupGeneration(generation)
         guard Self.available else {
             throw TVError.unsupported(L10n.text("This device can't run CatPawOpen sources."))
         }
-        let data = try await PluginDownloads.shared.data(at: bundleURL, http: http)
-        try Task.checkCancellation()
         // Each address keeps its own settings. The host reuses a small pool of idle bundles;
         // evicted workers restart with the same persisted profile on the next request.
         let key = LocalSourceLibrary.profileIdentity(at: bundleURL) ?? PluginChecksum.sha256(Data((bundleURL.absoluteString + "\n" + origin.absoluteString).utf8))
         let root = Self.storageRoot
-        let bundle = try LocalSourceLibrary.localFile(at: bundleURL) ?? root.appendingPathComponent("Bundles/" + key + "-" + PluginChecksum.sha256(data) + ".js")
-        try FileManager.default.createDirectory(at: bundle.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: bundle.path) { try data.write(to: bundle, options: .atomic) }
+        let bundle: URL
+        if let local = try LocalSourceLibrary.localFile(at: bundleURL) {
+            bundle = local
+        } else {
+            let data = try await PluginDownloads.shared.data(at: bundleURL, http: http)
+            try Task.checkCancellation()
+            try checkBackupGeneration(generation)
+            bundle = root.appendingPathComponent("Bundles/" + key + "-" + PluginChecksum.sha256(data) + ".js")
+            try FileManager.default.createDirectory(at: bundle.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: bundle.path) { try data.write(to: bundle, options: .atomic) }
+        }
+        try Task.checkCancellation()
         var params = params
         if let path = site.raw["catPawOpen"]?.string { params["catPawOpen"] = path }
         let operationID = UUID().uuidString
         var input: [String: JSONValue] = [
             "bundle": .string(bundle.path), "api": .string(bundleURL.absoluteString),
+            "backupGeneration": .number(Double(generation)),
             "profile": .string(root.appendingPathComponent("Profiles/" + key).path),
             // Saved Quark/UC/Baidu sign-ins, which bundles with a config center take as their own.
             "cloudAccounts": .string(CloudDriveAccounts.fileURL.path),
@@ -80,10 +98,11 @@ public actor EmbeddedNodeHost {
         ]
         input["operationId"] = .string(operationID)
         let body = try JSONEncoder().encode(input)
-        let kind = EmbeddedJarHost.kind(params)
+        let kind = params["catPrepareOnly"] == "1" ? "prepare-runtime" : EmbeddedJarHost.kind(params)
         let started = ContinuousClock.now
         Diagnostics.shared.record(.info, "jar.request", "source=\(site.key) node \(kind) begin")
         let control = try await self.start()
+        try checkBackupGeneration(generation)
         let envelope: [String: JSONValue]
         do {
             let answer: Data
@@ -94,6 +113,7 @@ public actor EmbeddedNodeHost {
                 // iOS takes back a suspended app's listening sockets; Node then listens again on new ports.
                 let fresh = try await relisten(after: control)
                 try Task.checkCancellation()
+                try checkBackupGeneration(generation)
                 answer = try await sendSource(body, to: fresh, operationID: UUID().uuidString)
             }
             envelope = try await CatalogResponseParser.decode(answer)
@@ -117,7 +137,7 @@ public actor EmbeddedNodeHost {
     /// sockets and Node then listens again on new ports, so an episode that was playing when the screen went off can't
     /// reach its address any more (#485). Nil when the address is still current, or Node can't say.
     public func relocate(_ url: URL) async -> URL? {
-        guard Self.available, let control = try? await start(),
+        guard !backupSuspended, Self.available, let control = try? await start(), !backupSuspended,
               let body = try? JSONEncoder().encode(["relocate": url.absoluteString]) else { return nil }
         let answer: Data
         do { answer = try await send(body, to: control) }
@@ -134,9 +154,9 @@ public actor EmbeddedNodeHost {
     /// The selected player's local proxy stays owned while paused; stop or replacement
     /// releases this lease. Old and rebound source ports resolve to the same worker.
     public func setPlaybackPinned(_ url: URL, pinned: Bool) async -> Bool {
-        guard Self.available, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+        guard !backupSuspended, Self.available, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
               ["127.0.0.1", "localhost", "::1", "[::1]"].contains(url.host?.lowercased() ?? ""),
-              let control = try? await start(),
+              let control = try? await start(), !backupSuspended,
               let body = try? JSONEncoder().encode(["sourcePlayback": JSONValue.string(url.absoluteString), "pinned": .bool(pinned)]) else { return false }
         let answer: Data
         do { answer = try await send(body, to: control) }
@@ -146,6 +166,55 @@ public actor EmbeddedNodeHost {
         } catch { return false }
         let response = try? JSONDecoder().decode([String: JSONValue].self, from: answer)
         return response?["applied"] == .bool(true)
+    }
+
+    /// The Node process remains alive. Its individual source workers must exit
+    /// before their profiles can be copied or replaced.
+    public func prepareForBackupRestore() async throws {
+        if !backupSuspended { backupGeneration += 1 }
+        backupSuspended = true
+        guard control != nil else { return }
+        try await backupMediaCommand("backup.prepare", acknowledgement: "prepared")
+        try await backupCommand("prepare", acknowledgement: "prepared")
+    }
+
+    public func reloadAfterBackup() async throws {
+        if control != nil {
+            try await backupCommand("resume", acknowledgement: "resumed")
+            try await backupMediaCommand("backup.finish", acknowledgement: "restored")
+        }
+        backupSuspended = false
+    }
+
+    private func checkBackupGeneration(_ generation: Int) throws {
+        guard !backupSuspended, generation == backupGeneration else { throw CancellationError() }
+    }
+
+    private func backupCommand(_ command: String, acknowledgement: String) async throws {
+        guard let task = control else { return }
+        let endpoint = try await task.value
+        let body = try JSONEncoder().encode(["backupOperation": JSONValue.string(command),
+                                            "backupGeneration": .number(Double(backupGeneration))])
+        let bytes: Data
+        do { bytes = try await send(body, to: endpoint, timeout: 25, controlOnly: true) }
+        catch let error as URLError where error.code == .cannotConnectToHost || error.code == .networkConnectionLost {
+            bytes = try await send(body, to: try await relisten(after: endpoint), timeout: 25, controlOnly: true)
+        }
+        let response = try JSONDecoder().decode([String: JSONValue].self, from: bytes)
+        guard response[acknowledgement] == .bool(true) else {
+            throw TVError.unsupported(response["error"]?.string ?? "来源运行库尚未结束任务，请稍后重试备份恢复。")
+        }
+    }
+
+    private func backupMediaCommand(_ method: String, acknowledgement: String) async throws {
+        guard let task = control else { return }
+        let endpoint = try await task.value
+        let input: [String: JSONValue] = ["service": .string(method), "params": .object([:])]
+        let bytes = try await send(JSONEncoder().encode(input), to: endpoint, timeout: 25, controlOnly: true)
+        let response = try JSONDecoder().decode([String: JSONValue].self, from: bytes)
+        guard response["serviceResult"]?.object?[acknowledgement] == .bool(true) else {
+            throw TVError.unsupported(response["error"]?.string ?? "媒体资料仍在写入，请稍后重试备份恢复。")
+        }
     }
 
     private func send(_ body: Data, to control: Control, timeout: TimeInterval = 150, controlOnly: Bool = false,
@@ -282,7 +351,7 @@ public actor EmbeddedNodeHost {
         FileManager.default.createFile(atPath: relistenFile.path, contents: nil)
         // Node 26 decrypts RSA PKCS#1 v1.5 (瓜子 signs in with it) through OpenSSL's implicit rejection, so it
         // needs no --security-revert, which it would refuse as an unknown CVE.
-        let arguments = ["node", main.path, file.path, relistenFile.path]
+        let arguments = ["node", main.path, file.path, relistenFile.path, "--yingxia-mobile"]
         let thread = Thread {
             // node_start expects its arguments in one contiguous block that lives as long as Node.
             let strings = arguments.map { Array($0.utf8CString) }

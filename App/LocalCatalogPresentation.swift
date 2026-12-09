@@ -9,10 +9,9 @@ struct LocalSitePageTitle: ViewModifier {
     func body(content: Content) -> some View {
         #if os(iOS)
         if hidesNavigationBar {
-            // Folder pages already have a fixed source/search header. Hiding
-            // the bar removes its entire reserved row, including the chevron.
-            content.navigationTitle("").navigationBarTitleDisplayMode(.inline)
-                .toolbar(.hidden, for: .navigationBar)
+            // Folder pages have a fixed source/search header, but each pushed
+            // depth must retain the system's interactive edge-swipe return.
+            content.modifier(LocalDetailNavigation())
         } else {
             content.navigationTitle("").navigationBarTitleDisplayMode(.inline)
         }
@@ -94,6 +93,7 @@ struct LocalSiteActionRowStyle: ButtonStyle {
 /// A two-column source picker keeps the whole tile tappable, including a long source name.
 struct LocalSourcePanelTile: View {
     @Environment(Store.self) private var store
+    @Environment(\.localSourceGlass) private var sourcePanel
     let site: Site
     var dimmed = false
     var chosen: Bool? = nil
@@ -113,7 +113,7 @@ struct LocalSourcePanelTile: View {
                 if chosen == true { Image(systemName: "checkmark.circle.fill").foregroundStyle(Brand.accent) }
             }
             .padding(10).frame(maxWidth: .infinity, minHeight: 76, alignment: .leading)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .background(Color.primary.opacity(sourcePanel ? 0 : 0.05), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
             .opacity(dimmed ? 0.45 : 1)
             .accessibilityElement(children: .combine)
@@ -125,6 +125,7 @@ struct LocalSourcePanelTile: View {
 struct LocalSitePosterCard: View {
     let video: Video
     let landscape: Bool
+    var sourceBadge: String? = nil
     private var badges: SourcePosterBadges {
         SourcePosterBadges(year: video.year, category: video.category, remarks: video.remarks)
     }
@@ -133,7 +134,14 @@ struct LocalSitePosterCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 Color.clear.aspectRatio(landscape ? 16.0 / 9.0 : 2.0 / 3.0, contentMode: .fit)
                     .overlay { PosterImage(url: PosterPresentation.imageURL(video.poster, excluding: [video.id]), headers: video.posterHeaders) }
-                    .overlay(alignment: .topLeading) { badgeRow(Array(badges.top.prefix(2))) }
+                    .overlay(alignment: .topLeading) {
+                        if let sourceBadge {
+                            HStack(spacing: 0) { badgeChips([sourceBadge]) }
+                                .padding(8).allowsHitTesting(false)
+                        } else {
+                            badgeRow(Array(badges.top.prefix(2)))
+                        }
+                    }
                     .overlay(alignment: .bottomLeading) {
                         badgeRow(Array(badges.bottom.prefix(3)))
                     }
@@ -222,6 +230,18 @@ enum LocalCatalogDetailArtwork {
 /// Source fields sometimes contain an entire pasted metadata block. Keep that text in the overview,
 /// while pills and credit labels use only the first bounded field, as MacCat does.
 struct LocalCatalogSourceMetadata {
+    /// One detail page repeatedly lays out these same fields while its overlays change.
+    @MainActor final class Cache {
+        private var last: (video: Video, listingCategory: String?, metadata: LocalCatalogSourceMetadata)?
+
+        func metadata(for video: Video, listingCategory: String?) -> LocalCatalogSourceMetadata {
+            if let last, last.video == video, last.listingCategory == listingCategory { return last.metadata }
+            let result = LocalCatalogSourceMetadata(video.keepingCategory(listingCategory))
+            last = (video, listingCategory, result)
+            return result
+        }
+    }
+
     let year: String?
     let area: String?
     let type: String?
@@ -239,7 +259,8 @@ struct LocalCatalogSourceMetadata {
         func compact(_ value: String) -> String { value.components(separatedBy: .whitespacesAndNewlines).joined() }
         var description = lines(video.synopsis)
         func field(_ value: String?, label: String, ownLabels: String, limit: Int, credit: Bool = false) -> String? {
-            let original = lines(value ?? "")
+            guard let value, !value.isEmpty else { return nil }
+            let original = lines(value)
             let text = original.replacingOccurrences(of: "^(?:\(ownLabels))\\s*[:：]\\s*", with: "", options: [.regularExpression, .caseInsensitive])
             let boundary = text.range(of: "\n(?:\(labels))\\s*[:：]", options: [.regularExpression, .caseInsensitive])
             let candidate = String(text[..<(boundary?.lowerBound ?? text.endIndex)]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -491,13 +512,8 @@ struct LocalCatalogSynopsisButton: View {
     let overview: String
     let open: () -> Void
     var body: some View {
-        Button(action: open) {
-            HStack(alignment: .center, spacing: 12) {
-                Text(overview).font(.system(size: 14)).lineSpacing(5).lineLimit(3)
-                    .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "chevron.right").font(.system(size: 16)).foregroundStyle(Brand.accent)
-            }.foregroundStyle(Color.primary.opacity(0.78)).frame(minHeight: 44).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("查看完整简介").accessibilityIdentifier("detail.overview")
+        LocalSynopsisCard(overview: overview, open: open)
+            .accessibilityIdentifier("detail.overview")
     }
 }
 
@@ -537,7 +553,7 @@ struct LocalCatalogEpisodePoster: View {
             VStack(alignment: .leading, spacing: 7) {
                 Color.clear.aspectRatio(16.0 / 9.0, contentMode: .fit)
                     .overlay {
-                        PosterImage(url: info?.still ?? video.poster, headers: info?.still == nil ? video.posterHeaders : [:], symbol: "play.rectangle")
+                        LocalCatalogEpisodeArtwork(primary: info?.still, fallback: video.poster, headers: video.posterHeaders)
                     }
                     .overlay {
                         if loading { ProgressView().tint(.white).padding(12).background(.black.opacity(0.5), in: Circle()) }

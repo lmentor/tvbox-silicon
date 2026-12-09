@@ -9,7 +9,9 @@ struct TMDBServiceSettingsView: View {
         SettingsPage(title: "TMDB", symbol: "film.stack") {
             SettingsGroup(footer: "默认使用内置 TMDB。关闭自定义后保留已填写的配置。") {
                 Toggle("自定义 TMDB", isOn: $config.enabled)
-                    .appOnChange(of: config.enabled) { _, enabled in if !enabled { save() } }
+                    .appOnChange(of: config.enabled) { _, enabled in
+                        if !enabled, config != TMDBServiceSettings.load() { save() }
+                    }
             }
             if config.enabled {
                 SettingsGroup(title: "自定义 TMDB") {
@@ -45,6 +47,11 @@ struct TMDBServiceSettingsView: View {
             }
             if let message { SettingsGroup { Text(message).font(.footnote).foregroundStyle(.secondary) } }
         }
+        .onReceive(NotificationCenter.default.publisher(for: LocalBackupReload.changed)) { note in
+            guard LocalBackupReload.includes(note, [.tmdb]) else { return }
+            config = TMDBServiceSettings.load()
+            credentialType = config.token.isEmpty ? "apiKey" : "token"; message = nil
+        }
     }
     private var credential: Binding<String> {
         Binding(get: { credentialType == "token" ? config.token : config.apiKey }, set: {
@@ -57,6 +64,7 @@ struct TMDBServiceSettingsView: View {
             if credentialType == "token" { config.apiKey = "" }
             else { config.token = "" }
             try config.save()
+            dismissAppKeyboard()
             message = config.enabled ? "已保存自定义 TMDB" : "已使用内置 TMDB"
         } catch { message = "配置无效，请检查 API、图片和代理地址。" }
     }

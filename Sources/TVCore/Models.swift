@@ -309,6 +309,8 @@ public struct PlaybackDescriptor: Codable, Hashable, Sendable {
     /// Optional so descriptors saved before live routing remain decodable.
     public var isLive: Bool?
     public var format: String
+    /// True when the selected source response declared the container. Nil supports older saved descriptors.
+    public var formatDeclared: Bool?
     public var audioURL: URL?
     public var audioHeaders: [String: String]
     public var proxyURL: URL?
@@ -318,10 +320,10 @@ public struct PlaybackDescriptor: Codable, Hashable, Sendable {
     public var resultJSON: String?
     /// Catalog image results bypass video resolution and open the native reader.
     public var reading: ReadingMedia?
-    public init(format: String = "", audioURL: URL? = nil, audioHeaders: [String: String] = [:], proxyURL: URL? = nil,
+    public init(format: String = "", formatDeclared: Bool? = nil, audioURL: URL? = nil, audioHeaders: [String: String] = [:], proxyURL: URL? = nil,
                 threadCount: Int? = nil, discPlaylist: Int? = nil, requestJSON: String? = nil, resultJSON: String? = nil, isLive: Bool? = nil,
                 reading: ReadingMedia? = nil) {
-        self.format = format; self.audioURL = audioURL; self.audioHeaders = audioHeaders; self.proxyURL = proxyURL
+        self.format = format; self.formatDeclared = formatDeclared; self.audioURL = audioURL; self.audioHeaders = audioHeaders; self.proxyURL = proxyURL
         self.threadCount = threadCount; self.discPlaylist = discPlaylist; self.requestJSON = requestJSON; self.resultJSON = resultJSON
         self.isLive = isLive
         self.reading = reading

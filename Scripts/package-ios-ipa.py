@@ -74,6 +74,8 @@ subprocess.run([sys.executable, str(repo / 'Scripts/validate-ios-player.py'), st
                cwd=repo, check=True)
 player_validation = json.loads((out / 'player-validation.json').read_text())
 assert not player_validation['errors'], player_validation['errors']
+subprocess.run([sys.executable, str(repo / 'Scripts/validate-ios-icons.py'), str(app), str(out)], cwd=repo, check=True)
+icon_validation = json.loads((out / 'icon-validation.json').read_text())
 info = plistlib.loads((app / 'Info.plist').read_bytes())
 assert str(info['CFBundleVersion']) == str(config['build_number']), info['CFBundleVersion']
 assert info['MinimumOSVersion'] == '16.2', info['MinimumOSVersion']
@@ -126,6 +128,7 @@ report = {
     'framework_count': validation['framework_count'],
     'validation_errors': validation['errors'],
     'player_validation': player_validation,
+    'icon_validation': icon_validation,
     'native_source_changes_during_build': native_changed,
     'post_archive_validation_tool_updates': tool_updates,
 }
@@ -142,7 +145,7 @@ assert not pending.exists() and not previous.exists(), 'An interrupted publicati
 pending.mkdir()
 for name in [ipa.name, 'SHA256SUMS.txt', 'ipa-validation.json', 'source-sha256-after.json',
              'archive.log', 'archive-result.json', 'build-command.json', 'player-validation.json',
-             'native-sha256-before.json', 'ios-linkmap.txt']:
+             'native-sha256-before.json', 'ios-linkmap.txt', 'icon-validation.json']:
     shutil.copy2(out / name, pending / name)
 if args.revalidate_tools:
     shutil.copy2(out / 'packaging-source-sha256.json', pending / 'packaging-source-sha256.json')

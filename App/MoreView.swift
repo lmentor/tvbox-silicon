@@ -27,9 +27,9 @@ struct PhoneTabs: Equatable {
     static func slots(horizontal: UserInterfaceSizeClass?, vertical: UserInterfaceSizeClass?) -> Int {
         horizontal == .regular && vertical == .regular ? wideBarSlots : barSlots
     }
-    static let standard = PhoneTabs(bar: [.home, .discover, .live, .search], more: [.music, .manga, .sites, .files, .history, .favorites, .downloads, .messages, .settings])
+    static let standard = PhoneTabs(bar: [.home, .discover, .live, .search], more: [.music, .manga, .novels, .sites, .files, .history, .following, .favorites, .downloads, .messages, .settings])
     /// The iPad sidebar's order until the viewer arranges it. Messages is left out: only the phone lists it.
-    static let sidebarStandard: [AppSection] = [.home, .discover, .live, .music, .manga, .search, .sites, .files, .history, .favorites, .downloads, .settings]
+    static let sidebarStandard: [AppSection] = [.home, .discover, .live, .music, .manga, .novels, .search, .sites, .files, .history, .following, .favorites, .downloads, .settings]
     var bar: [AppSection]
     var more: [AppSection]
 
@@ -84,10 +84,13 @@ extension AppSection {
         case .live: Color(red: 1.0, green: 0.45, blue: 0.32)
         case .music, .nowPlaying: Color(red: 1.0, green: 0.34, blue: 0.56)
         case .manga: Color(red: 1.0, green: 0.58, blue: 0.0)
+        case .novels: Brand.teal
+        case .telegram: Brand.cyan
         case .search: Color(red: 0.36, green: 0.60, blue: 1.0)
         case .push: Brand.teal
         case .sites, .python: Color(red: 0.60, green: 0.46, blue: 1.0)
         case .history: Brand.amber
+        case .following: Brand.indigo
         case .favorites: Brand.rose
         case .downloads: Brand.teal
         case .messages: Color(red: 1.0, green: 0.60, blue: 0.20)

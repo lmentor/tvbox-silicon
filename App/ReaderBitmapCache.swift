@@ -22,7 +22,8 @@ struct ReaderBitmapKey: Hashable, Sendable {
 @MainActor final class ReaderBitmapCache {
     private struct Request {
         let id: UUID
-        let task: Task<CGImage, Error>
+        var task: Task<Void, Never>?
+        var waiters: [UUID: CheckedContinuation<CGImage, Error>]
     }
     private let limit: Int
     private let decoder = ReaderBitmapDecoder()
@@ -47,35 +48,51 @@ struct ReaderBitmapKey: Hashable, Sendable {
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
         if let image = cached(key) { return image }
-        let request: Request
-        if let pending = requests[key] { request = pending }
-        else {
-            let decoder = decoder
-            let task = Task {
-                let data = try await load()
-                try Task.checkCancellation()
-                let image = await decoder.image(data, width: CGFloat(key.pixelWidth))
-                try Task.checkCancellation()
-                guard let image else { throw DecodeFailure.invalidImage }
-                return image
+        let waiter = UUID()
+        return try await withTaskCancellationHandler {
+            let image: CGImage = try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                if var request = requests[key] {
+                    request.waiters[waiter] = continuation
+                    requests[key] = request
+                } else {
+                    let id = UUID(), decoder = decoder
+                    requests[key] = Request(id: id, task: nil, waiters: [waiter: continuation])
+                    requests[key]?.task = Task {
+                        let result: Result<CGImage, Error>
+                        do {
+                            try Task.checkCancellation()
+                            let data = try await load()
+                            try Task.checkCancellation()
+                            let image = await decoder.image(data, width: CGFloat(key.pixelWidth))
+                            try Task.checkCancellation()
+                            guard let image else { throw DecodeFailure.invalidImage }
+                            result = .success(image)
+                        } catch { result = .failure(error) }
+                        finish(key, id: id, result: result)
+                    }
+                }
             }
-            request = Request(id: UUID(), task: task)
-            requests[key] = request
-        }
-        let image: CGImage
-        do { image = try await request.task.value }
-        catch {
-            if requests[key]?.id == request.id { requests[key] = nil }
-            if closed || Task.isCancelled { throw CancellationError() }
-            throw error
-        }
-        guard !closed else { throw CancellationError() }
-        if requests[key]?.id == request.id {
+            try Task.checkCancellation()
+            guard !closed else { throw CancellationError() }
+            return image
+        } onCancel: { Task { @MainActor in self.cancel(key, waiter: waiter) } }
+    }
+
+    private func cancel(_ key: ReaderBitmapKey, waiter: UUID) {
+        guard var request = requests[key], let continuation = request.waiters.removeValue(forKey: waiter) else { return }
+        continuation.resume(throwing: CancellationError())
+        if request.waiters.isEmpty {
             requests[key] = nil
-            retain(image, for: key)
-        }
-        try Task.checkCancellation()
-        return image
+            request.task?.cancel()
+        } else { requests[key] = request }
+    }
+
+    private func finish(_ key: ReaderBitmapKey, id: UUID, result: Result<CGImage, Error>) {
+        guard !closed, let request = requests[key], request.id == id else { return }
+        requests[key] = nil
+        if case .success(let image) = result { retain(image, for: key) }
+        for waiter in request.waiters.values { waiter.resume(with: result) }
     }
 
     private func retain(_ image: CGImage, for key: ReaderBitmapKey) {
@@ -93,7 +110,10 @@ struct ReaderBitmapKey: Hashable, Sendable {
 
     func close() {
         closed = true
-        for request in requests.values { request.task.cancel() }
+        for request in requests.values {
+            request.task?.cancel()
+            for waiter in request.waiters.values { waiter.resume(throwing: CancellationError()) }
+        }
         requests.removeAll()
         values.removeAll()
         order.removeAll()

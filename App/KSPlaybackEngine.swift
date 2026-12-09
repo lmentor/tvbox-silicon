@@ -27,9 +27,11 @@ struct KSPlaybackSubtitleBitmap: Identifiable, Equatable {
     let image: UIImage
     let origin: CGPoint
     let canvasSize: CGSize
+    var isPGS = false
+    var isASS = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.id == rhs.id && lhs.image === rhs.image && lhs.origin == rhs.origin && lhs.canvasSize == rhs.canvasSize
+        lhs.id == rhs.id && lhs.image === rhs.image && lhs.origin == rhs.origin && lhs.canvasSize == rhs.canvasSize && lhs.isPGS == rhs.isPGS && lhs.isASS == rhs.isASS
     }
 }
 
@@ -38,35 +40,50 @@ struct KSPlaybackSubtitleBitmap: Identifiable, Equatable {
 private final class KSExternalSubtitleDocument {
     let document: SubtitleDocument
     var timing: SubtitleTiming
-    private let cues: [SubtitlePart]
-    private let reach: [Double]
+    private let plain: Index
+    private lazy var authored: Index = {
+        guard let text = document.sourceText else { return plain }
+        let parser = AssParse(), scanner = Scanner(string: text)
+        _ = scanner.scanCharacters(from: .controlCharacters)
+        guard parser.canParse(scanner: scanner) else { return plain }
+        let parts = parser.parse(scanner: scanner)
+        return parts.isEmpty ? plain : Index(parts)
+    }()
+
     init(_ document: SubtitleDocument, timing: SubtitleTiming) {
-        self.document = document; self.timing = timing
-        var parts: [SubtitlePart] = []
-        if document.format.isStyled, let text = document.sourceText {
-            let parser = AssParse(), scanner = Scanner(string: text)
-            _ = scanner.scanCharacters(from: .controlCharacters)
-            if parser.canParse(scanner: scanner) { parts = parser.parse(scanner: scanner) }
-        }
-        if parts.isEmpty {
-            parts = document.cues.map { SubtitlePart(Double($0.start) / 1_000_000, Double($0.end) / 1_000_000, $0.text) }
-        }
-        cues = parts.sorted { $0.start < $1.start }
-        var latest = -Double.infinity
-        reach = cues.map { latest = max(latest, $0.end); return latest }
+        self.document = document
+        self.timing = timing
+        plain = Index(document.cues.map { SubtitlePart(Double($0.start) / 1_000_000, Double($0.end) / 1_000_000, $0.text) })
     }
-    func parts(at time: Double) -> [SubtitlePart] {
-        var low = 0, high = cues.count
-        while low < high {
-            let middle = (low + high) / 2
-            if cues[middle].start <= time { low = middle + 1 } else { high = middle }
+
+    func parts(at time: Double, attributedFallback: Bool = false) -> [SubtitlePart] {
+        let index = attributedFallback && document.format.isStyled ? authored : plain
+        return index.parts(at: time)
+    }
+
+    private struct Index {
+        let cues: [SubtitlePart]
+        let reach: [Double]
+
+        init(_ parts: [SubtitlePart]) {
+            cues = parts.sorted { $0.start < $1.start }
+            var latest = -Double.infinity
+            reach = cues.map { latest = max(latest, $0.end); return latest }
         }
-        var index = low - 1, result: [SubtitlePart] = []
-        while index >= 0, reach[index] > time {
-            if cues[index].end > time { result.append(cues[index]) }
-            index -= 1
+
+        func parts(at time: Double) -> [SubtitlePart] {
+            var low = 0, high = cues.count
+            while low < high {
+                let middle = (low + high) / 2
+                if cues[middle].start <= time { low = middle + 1 } else { high = middle }
+            }
+            var index = low - 1, result: [SubtitlePart] = []
+            while index >= 0, reach[index] > time {
+                if cues[index].end > time { result.append(cues[index]) }
+                index -= 1
+            }
+            return result.reversed()
         }
-        return result.reversed()
     }
 }
 
@@ -105,7 +122,8 @@ struct KSPlaybackChapter: Identifiable, Equatable {
 }
 
 /// The sole active iOS playback core. The facade keeps every consumer on the same
-/// media identity and serializes seeks because FFmpeg accepts only one seek at a time.
+/// media identity and forwards the latest seek immediately; the native worker
+/// cancels obsolete work while serializing FFmpeg access.
 @MainActor @Perceptible final class KSPlaybackEngine: NSObject, MediaPlayerDelegate {
     private(set) var position = 0.0
     private(set) var duration = 0.0
@@ -123,10 +141,13 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     private(set) var subtitleImages: [UIImage] = []
     private(set) var subtitleBitmaps: [KSPlaybackSubtitleBitmap] = []
     private(set) var subtitleStyledParts: [SubtitlePart] = []
+    private(set) var subtitleASSRendered = false
     private(set) var secondarySubtitleLines: [String] = []
     private(set) var secondarySubtitleImages: [UIImage] = []
     private(set) var secondarySubtitleBitmaps: [KSPlaybackSubtitleBitmap] = []
     private(set) var secondarySubtitleStyledParts: [SubtitlePart] = []
+    private(set) var secondarySubtitleASSRendered = false
+    var companionBytesRead: Int64 { core?.companionBytesRead ?? 0 }
     private(set) var bytesRead: Int64 = 0
     private(set) var bitrate: Double = 0
     private(set) var frameRate: Double = 0
@@ -154,6 +175,11 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     var pictureInPictureSubtitleProvider: ((Double) -> (primary: PlayerSubtitlePresentation, secondary: PlayerSubtitlePresentation))?
     private(set) var renderingRevision = UUID()
     var renderView: UIView? { externalHost == nil ? core?.view : nil }
+    /// Read by the enhancement panel on its one-second refresh, without adding
+    /// renderer statistics to the high-frequency playback observation clock.
+    var videoEnhancementStatus: KSNativeVideoEnhancementStatus? {
+        (core?.videoOutput as? MetalPlayView)?.nativeEnhancementStatus
+    }
     var pipController: AVPictureInPictureController? { pipPresenter?.controller ?? core?.pipController }
     var pictureInPictureActive: Bool { pipController?.isPictureInPictureActive == true }
     var inputRevision: UUID { openID }
@@ -211,14 +237,18 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     @PerceptionIgnored private weak var observedPiP: AVPictureInPictureController?
     @PerceptionIgnored private var clock: Task<Void, Never>?
     @PerceptionIgnored private var thumbnailReader: PlaybackThumbnailReader?
+    private(set) var thumbnailInvalidation = UUID()
     @PerceptionIgnored private weak var externalHost: UIView?
     @PerceptionIgnored private var audioOff = false
     @PerceptionIgnored private var defaultTracks: [String: String] = [:]
     @PerceptionIgnored private var subtitlePolicy = SubtitleTrackSelection()
+    @PerceptionIgnored private var subtitlePreferences = SubtitleTrackPreferenceSession(scope: nil)
     @PerceptionIgnored private var externalSubtitleDocuments: [String: KSExternalSubtitleDocument] = [:]
     @PerceptionIgnored private var externalSubtitleOrder: [String] = []
     @PerceptionIgnored private var pendingTrackSelections: [(KSPlaybackTrack.Kind, String?)] = []
     @PerceptionIgnored private var wantsPlaying = false
+    @PerceptionIgnored private var replacementPlaybackIntent: Bool?
+    @PerceptionIgnored private var replacementCommandID: UUID?
     @PerceptionIgnored private var backgroundSuspended = false
     @PerceptionIgnored private var audioInterruptionObserver: PlayerAudioInterruption?
     @PerceptionIgnored private var audioInterrupted = false
@@ -233,14 +263,15 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     @PerceptionIgnored private var decoderDiagnosticCount = 0
     @PerceptionIgnored private var pictureWatchdog = PlaybackPictureWatchdog()
     @PerceptionIgnored private var liveWatchdog = LivePlaybackWatchdog()
+    @PerceptionIgnored private var foregroundRecovery = PlaybackForegroundRecovery()
     @PerceptionIgnored private var startupStages = Set<String>()
     @PerceptionIgnored private var nextPlaybackInfoSample = 0.0
+    @PerceptionIgnored private var nextPlaybackPerformanceSample = 0.0
     @PerceptionIgnored private var lastStoppedPicture: Double?
     @PerceptionIgnored private var primarySubtitleOutputSnapshot: KSPlaybackSubtitleOutputSnapshot?
     @PerceptionIgnored private var secondarySubtitleOutputSnapshot: KSPlaybackSubtitleOutputSnapshot?
-    #if DEBUG
-    @PerceptionIgnored private var nextRenderDiagnostic = 0.0
-    #endif
+    @PerceptionIgnored private let primaryASSRenderer = LibASSSubtitleRenderer()
+    @PerceptionIgnored private let secondaryASSRenderer = LibASSSubtitleRenderer()
     @PerceptionIgnored private var seekSequence = 0
     // A suspended overlay must wake for a paused seek even when the sampled
     // position is unchanged. This changes only at explicit transport boundaries.
@@ -263,17 +294,25 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     func beginPlaybackRequest() {
         // A fresh user selection after a call may play. A preparation callback
         // for an older request must not clear the interruption's pause.
-        if !audioInterrupted { interruptionPausePending = false }
+        if acceptAudioForPlaybackRequest() { interruptionPausePending = false }
     }
 
-    func open(url: URL, headers: [String: String], mediaID: String, format: String? = nil,
-              discPlaylist: Int? = nil, startTime: Double = 0, isLive: Bool = false,
+    func open(url: URL, headers: [String: String], mediaID: String, isHLS: Bool = false,
+              discPlaylist: Int? = nil, disc: DiscPlaybackResource? = nil,
+              startTime: Double = 0, isLive: Bool = false,
               audioURL: URL? = nil, audioHeaders: [String: String] = [:],
-              cacheIOURL: URL? = nil, audioCacheIOURL: URL? = nil, selections: KSPlaybackSelections? = nil) {
-        shutdown()
+              cacheIOURL: URL? = nil, audioCacheIOURL: URL? = nil, selections: KSPlaybackSelections? = nil,
+              preservingPictureInPicture: Bool = false) {
+        let replacementIntent = preservingPictureInPicture ? replacementPlaybackIntent : nil
+        let replacementCommands = preservingPictureInPicture ? replacementCommandID : nil
+        shutdown(preservingPictureInPicture: preservingPictureInPicture)
+        // Restore can deactivate PiP while a transport callback is queued.
+        // Opening its selected input still owns that command; explicit stop
+        // already invalidated the token before this request could be reached.
+        replacementCommandID = replacementCommands
         self.mediaID = mediaID
         openID = UUID(); let activeOpen = openID
-        thumbnailReader = PlaybackThumbnailReader(url: cacheIOURL ?? url, headers: cacheIOURL == nil ? headers : [:])
+        thumbnailReader = PlaybackThumbnailReader(url: cacheIOURL ?? url, headers: cacheIOURL == nil ? headers : [:], disc: disc, isHLS: isHLS)
         let options = KSPlaybackOptions()
         options.selections = selections
         options.preferredAudioTrackID = selections?.audio.flatMap(Int32.init)
@@ -282,10 +321,19 @@ struct KSPlaybackChapter: Identifiable, Equatable {
             subtitlePolicy.selectPrimary(selections.subtitle)
             subtitlePolicy.selectSecondary(selections.secondarySubtitle)
             subtitleSelection = subtitlePolicy.primary; secondarySubtitleSelection = subtitlePolicy.secondary
+            subtitlePreferences = SubtitleTrackPreferenceSession(scope: nil, preserving: subtitlePolicy)
             audioOff = selections.audio == "no"
         }
         options.appendHeader(headers)
         options.cacheIOURL = cacheIOURL
+        if let disc {
+            options.disc = disc
+            options.inputFormat = disc.format == .dvd ? "mpeg" : "mpegts"
+            options.dolbySeekPosition = { @Sendable time, isCurrent in
+                disc.seekPosition(at: time, isCurrent: isCurrent)
+            }
+        }
+        if isHLS { options.inputFormat = "hls" }
         options.companionAudioURL = audioURL
         options.companionAudioHeaders = audioHeaders.isEmpty ? headers : audioHeaders
         options.companionAudioCacheIOURL = audioCacheIOURL
@@ -318,6 +366,12 @@ struct KSPlaybackChapter: Identifiable, Equatable {
                 Diagnostics.shared.record(.warning, "player.decoder", "error=\(PlaybackFailureDiagnostics.codes(error)) \(self.failureDiagnostic)")
             }
         }
+        options.onDolbyDiagnostic = { @Sendable [weak self] message in
+            Task { @MainActor [weak self] in
+                guard let self, self.mediaID == mediaID, self.openID == activeOpen else { return }
+                Diagnostics.shared.record(.info, "player.dolby", message)
+            }
+        }
         options.hardwareDecode = decoder != "software"
         options.isLiveStreaming = isLive
         options.asynchronousDecompression = decoder != "software"
@@ -325,6 +379,7 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         options.videoDelay = -audioDelay
         options.startPlayTime = max(0, startTime)
         options.autoSelectEmbedSubtitle = true
+        // URL inputs (including companion audio) use this deadline. Custom disc I/O owns its Range timeout.
         options.formatContextOptions["rw_timeout"] = 20_000_000
         // A live TS already lists its programs in PAT/PMT. Forcing further PMT
         // scanning prevents FFmpeg from finishing once those tracks are known.
@@ -336,9 +391,12 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         let playerIdentity = ObjectIdentifier(player)
         core = player
         if let output = player.videoOutput as? MetalPlayView, AVPictureInPictureController.isPictureInPictureSupported() {
-            let presenter = KSCompositedPictureInPicture(engine: self, player: player)
+            // Input replacement reuses the same concrete KSMEPlayer, which is
+            // AVKit's playback delegate. Keep its active controller/layer lease.
+            let presenter = pipPresenter ?? KSCompositedPictureInPicture(engine: self, player: player)
             pipPresenter = presenter
             player.applicationPictureInPictureController = presenter.controller
+            output.pictureInPictureActive = presenter.controller.isPictureInPictureActive
             output.pictureInPictureFrame = { [weak self, weak player, weak presenter, weak output] buffer, timestamp in
                 guard let self, let player, let presenter, let output, self.core === player,
                       self.openID == activeOpen else { return false }
@@ -371,7 +429,10 @@ struct KSPlaybackChapter: Identifiable, Equatable {
             host.addSubview(picture)
         }
         wantsPlaying = !pausedForDeviceLock && !audioInterrupted && !interruptionPausePending
+            && (replacementIntent ?? true)
         paused = !wantsPlaying; buffering = wantsPlaying
+        replacementPlaybackIntent = nil
+        player.pictureInPicturePausedOverride = replacementCommands == nil ? nil : !wantsPlaying
         renderingRevision = UUID()
         player.prepareToPlay()
         let identity = mediaID
@@ -393,24 +454,62 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         return KSMEPlayer(url: url, options: options)
     }
     func shutdown() {
+        shutdown(preservingPictureInPicture: false)
+    }
+    func prepareForInputReplacement() {
+        shutdown(preservingPictureInPicture: true)
+        guard pipPresenter?.controller.isPictureInPictureActive == true, let player = idleCore else { return }
+        let commandID = UUID(), playerIdentity = ObjectIdentifier(player)
+        replacementCommandID = commandID
+        replacementPlaybackIntent = true
+        wantsPlaying = true; paused = false
+        player.pictureInPicturePausedOverride = false
+        // PiP keeps this native delegate while the next address is resolved.
+        // Its commands belong to the next input, including an actor hop that
+        // finishes after open() has made this same concrete player active.
+        player.playbackCommand = { @Sendable [weak self] playing in
+            Task { @MainActor [weak self] in
+                guard let self, let player = self.core ?? self.idleCore,
+                      self.replacementCommandID == commandID, ObjectIdentifier(player) == playerIdentity else { return }
+                if playing { self.play() } else { self.pause() }
+            }
+        }
+        // The closed input has no valid seek timeline. The new input installs
+        // its own seek callback once its URL and tracks are being prepared.
+        player.seekCommand = { _ in }
+    }
+    private func shutdown(preservingPictureInPicture: Bool) {
+        // A session reset can precede asynchronous next-episode resolution.
+        // The retained idle core still owns AVKit's playback delegate during it.
+        let preservesPiP = preservingPictureInPicture && (core != nil || idleCore != nil)
+            && pipPresenter?.controller.isPictureInPictureActive == true
         transportRevision = UUID()
         backgroundSuspended = false
         // Keep the active system interruption across decoder/input replacement,
         // but never carry an old item's automatic-resume intent into a new one.
         resumeAfterAudioInterruption = false
-        PictureInPicture.shared.stop(engine: self)
+        if !preservesPiP {
+            (core ?? idleCore)?.pictureInPicturePausedOverride = nil
+            replacementPlaybackIntent = nil; replacementCommandID = nil
+            PictureInPicture.shared.stop(engine: self)
+        }
         openID = UUID()
         if let output = core?.videoOutput as? MetalPlayView {
-            output.pictureInPictureFrame = nil; output.pictureInPictureActive = false
+            output.pictureInPictureFrame = nil; output.pictureInPictureActive = preservesPiP
         }
-        pipPresenter?.reset(); pipPresenter = nil
-        core?.applicationPictureInPictureController = nil
+        if preservesPiP {
+            pipPresenter?.prepareForInputReplacement()
+        } else {
+            pipPresenter?.reset(); pipPresenter = nil
+            core?.applicationPictureInPictureController = nil
+        }
         clock?.cancel(); clock = nil
         thumbnailReader?.cancel(); thumbnailReader = nil
         let cancelled = [currentSeek, pendingSeek].compactMap { $0 }
         currentSeek = nil; pendingSeek = nil; seekSequence += 1; renderingTimeline &+= 1
-        core?.delegate = nil; core?.playbackCommand = nil; core?.seekCommand = nil
-        core?.pipController?.stopPictureInPicture(); observedPiP = nil
+        core?.delegate = nil
+        (core ?? idleCore)?.playbackCommand = nil; (core ?? idleCore)?.seekCommand = nil
+        if !preservesPiP { core?.pipController?.stopPictureInPicture(); observedPiP = nil }
         if let core {
             core.shutdown()
             core.view?.removeFromSuperview()
@@ -419,26 +518,34 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         core = nil; options = nil
         failedVideo = false; decoderDiagnosticCount = 0; pictureWatchdog = PlaybackPictureWatchdog(); startupStages = []
         liveWatchdog = LivePlaybackWatchdog()
+        foregroundRecovery = PlaybackForegroundRecovery()
         nextPlaybackInfoSample = 0
+        nextPlaybackPerformanceSample = 0
         videoBitDepth = nil
         mediaID = nil; position = 0; duration = 0; bufferedPosition = 0
         lastStoppedPicture = nil
         isReady = false; paused = true; buffering = false; wantsPlaying = false; hasPicture = false
         hasPresentedPicture = false
         externalSubtitleDocuments = [:]; externalSubtitleOrder = []
+        primaryASSRenderer.reset(); secondaryASSRenderer.reset()
         tracks = []; chapters = []; clearSubtitleOutput(); presentationSize = .zero
         bytesRead = 0; bitrate = 0; frameRate = 0; audioOff = false
-        videoSelection = nil; audioSelection = nil; subtitleSelection = nil; secondarySubtitleSelection = "no"; subtitlePolicy = SubtitleTrackSelection(); pendingTrackSelections = []; defaultTracks = [:]; suppliedChapters = []; playbackInfo = PlaybackInfo(); currentDecoder = "准备中"
+        videoSelection = nil; audioSelection = nil; subtitleSelection = nil; secondarySubtitleSelection = "no"; subtitlePolicy = SubtitleTrackSelection(); subtitlePreferences = SubtitleTrackPreferenceSession(scope: nil); pendingTrackSelections = []; defaultTracks = [:]; suppliedChapters = []; playbackInfo = PlaybackInfo(); currentDecoder = "准备中"
         renderingRevision = UUID()
         for request in cancelled { request.completion(false) }
     }
     func play() {
         transportRevision = UUID()
-        guard !audioInterrupted, core != nil else { return }
+        guard core != nil || replacementPlaybackIntent != nil, acceptAudioForPlaybackRequest() else { return }
         if !failedVideo { guard reactivateInterruptedAudio() else { return } }
         interruptionPausePending = false
         pausedForDeviceLock = false
         wantsPlaying = true; paused = false
+        if replacementPlaybackIntent != nil { replacementPlaybackIntent = true }
+        if let player = core ?? idleCore, player.pictureInPicturePausedOverride != nil {
+            player.pictureInPicturePausedOverride = false
+        }
+        guard core != nil else { return }
         // A foreground rebuild may still be deferred. Accept a newer explicit
         // resume as intent without restarting that failed/hidden native output.
         if failedVideo || backgroundSuspended { return }
@@ -450,6 +557,10 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     func pause() {
         transportRevision = UUID()
         resumeAfterAudioInterruption = false
+        if replacementPlaybackIntent != nil { replacementPlaybackIntent = false }
+        if let player = core ?? idleCore, player.pictureInPicturePausedOverride != nil {
+            player.pictureInPicturePausedOverride = true
+        }
         wantsPlaying = false; paused = true; core?.pause(); synchronizePictureInPictureClock()
     }
     func pauseForDeviceLock(resumePending: Bool) -> Bool {
@@ -483,6 +594,16 @@ struct KSPlaybackChapter: Identifiable, Equatable {
             if resume { play() }
         }
     }
+    private func acceptAudioForPlaybackRequest() -> Bool {
+        guard audioInterrupted else { return true }
+        // An interruption end can be missed while the process is suspended.
+        // Explicit Play/new selection may retry activation: an active call
+        // rejects it, while success proves the stale latch can be released.
+        guard reactivateInterruptedAudio() else { return false }
+        audioInterrupted = false
+        resumeAfterAudioInterruption = false
+        return true
+    }
     private func reactivateInterruptedAudio() -> Bool {
         guard needsAudioReactivation else { return true }
         do {
@@ -503,6 +624,11 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     func resumeAfterForeground() {
         guard let core else { return }
         let resumeHeldOutput = backgroundSuspended && UIApplication.shared.applicationState == .active
+        if UIApplication.shared.applicationState == .active, !failedVideo {
+            let selectedVideo = videoSelection != "no" && tracks.contains { $0.kind == .video && $0.selected }
+            foregroundRecovery.begin(now: ProcessInfo.processInfo.systemUptime,
+                                     outputTime: selectedVideo ? core.displayedVideoTime : position)
+        }
         if resumeHeldOutput { backgroundSuspended = false }
         core.enterForeground()
         if resumeHeldOutput, wantsPlaying, !failedVideo, !audioInterrupted, !seeking { core.play() }
@@ -548,9 +674,10 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         if let core { sampleSubtitles(core, at: time) }
         let values = pictureInPictureSubtitleProvider?(time)
         return (values?.primary ?? PlayerSubtitlePresentation(lines: subtitleLines, styledParts: subtitleStyledParts,
-                    sourceTime: subtitleSourceTime, bitmaps: subtitleBitmaps),
+                    sourceTime: subtitleSourceTime, bitmaps: subtitleBitmaps, rendersASS: subtitleASSRendered),
                 values?.secondary ?? PlayerSubtitlePresentation(lines: secondarySubtitleLines, styledParts: secondarySubtitleStyledParts,
-                    sourceTime: secondarySubtitleSourceTime, bitmaps: secondarySubtitleBitmaps), SubtitleStyle.load())
+                    sourceTime: secondarySubtitleSourceTime, bitmaps: secondarySubtitleBitmaps,
+                    rendersASS: secondarySubtitleASSRendered), SubtitleStyle.load())
     }
     func setMuted(_ value: Bool) { muted = value; core?.isMuted = value || audioOff }
     func setVolume(_ value: Float) { volume = min(1, max(0, value)); core?.playbackVolume = volume }
@@ -585,12 +712,17 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         renderingTimeline &+= 1
         let target = min(max(0, requested), duration > 0 ? max(0, duration - 0.05) : max(0, requested))
         let request = SeekRequest(sequence: seekSequence, time: target, completion: completion)
-        if let previous = pendingSeek { previous.completion(false) }
+        let superseded = [currentSeek, pendingSeek].compactMap { $0 }
+        currentSeek = nil
         pendingSeek = request
         clearSubtitleOutput()
+        bufferedPosition = target
         position = target
         pipPresenter?.invalidatePicture(at: target)
-        if currentSeek == nil { performNextSeek() }
+        // Submit before notifying old callers: their completions can seek again,
+        // pause, or replace the input. They must see the new request as its owner.
+        performNextSeek()
+        for previous in superseded { previous.completion(false) }
     }
     private func performNextSeek() {
         guard let request = pendingSeek, let player = core, let identity = mediaID else { return }
@@ -640,8 +772,9 @@ struct KSPlaybackChapter: Identifiable, Equatable {
     func removeExternalSubtitle(_ id: String) {
         guard externalSubtitleDocuments.removeValue(forKey: id) != nil else { return }
         externalSubtitleOrder.removeAll { $0 == id }
-        if subtitlePolicy.primary == id { subtitlePolicy.selectPrimary("no") }
-        if subtitlePolicy.secondary == id { subtitlePolicy.selectSecondary("no") }
+        if subtitlePolicy.primary == id { subtitlePreferences.select("no", for: .primary, tracks: [], remember: false) }
+        if subtitlePolicy.secondary == id { subtitlePreferences.select("no", for: .secondary, tracks: [], remember: false) }
+        subtitlePolicy = subtitlePreferences.selection
         subtitleSelection = subtitlePolicy.primary; secondarySubtitleSelection = subtitlePolicy.secondary
         clearSubtitleOutput(); refreshTracks(); onTick?()
     }
@@ -649,17 +782,39 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         for document in externalSubtitleDocuments.values { document.timing = timing }
         clearSubtitleOutput(); onTick?()
     }
-    func selectSubtitle(id: String?) {
-        guard core != nil else { return }
-        subtitlePolicy.selectPrimary(id)
-        subtitleSelection = subtitlePolicy.primary
-        secondarySubtitleSelection = subtitlePolicy.secondary
-        clearSubtitleOutput(); onTick?()
-        select(.subtitle, id: subtitleSelection)
+    /// Called once per open, before source subtitle files begin arriving. Recovery snapshots
+    /// describe this exact input and outrank the saved semantic preference.
+    func configureSubtitlePreferences(scope: String?, preservingSelection: Bool = false) {
+        subtitlePreferences = SubtitleTrackPreferenceSession(scope: scope,
+            preserving: preservingSelection ? subtitlePolicy : nil)
+        subtitlePreferences.restore(tracks: semanticSubtitleTracks())
+        subtitlePolicy = subtitlePreferences.selection
+        subtitleSelection = subtitlePolicy.primary; secondarySubtitleSelection = subtitlePolicy.secondary
+        clearSubtitleOutput(); refreshTracks()
     }
-    func selectSecondarySubtitle(id: String?) {
+    var allowsAutomaticExternalSubtitle: Bool { subtitlePreferences.allowsAutomaticExternalPrimary }
+    private func semanticSubtitleTracks() -> [SubtitleSemanticTrack] {
+        let native = (core?.tracks(mediaType: .subtitle) ?? []).map { track in
+            SubtitleSemanticTrack(id: String(track.trackID), title: track.name, language: track.languageCode,
+                format: (track as? FFmpegAssetTrack)?.codecName,
+                rendition: (track as? FFmpegAssetTrack)?.subtitleRendition ?? "embedded")
+        }
+        return native + externalSubtitleOrder.compactMap { id in
+            guard let document = externalSubtitleDocuments[id]?.document else { return nil }
+            return SubtitleSemanticTrack(id: id, title: document.name, language: document.language,
+                format: document.format.rawValue, rendition: "external")
+        }
+    }
+    func selectSubtitle(id: String?, remember: Bool = true) {
+        selectSubtitle(id: id, target: .primary, remember: remember)
+    }
+    func selectSecondarySubtitle(id: String?, remember: Bool = true) {
+        selectSubtitle(id: id, target: .secondary, remember: remember)
+    }
+    private func selectSubtitle(id: String?, target: SubtitleTrackSelection.Target, remember: Bool) {
         guard core != nil else { return }
-        subtitlePolicy.selectSecondary(id)
+        subtitlePreferences.select(id, for: target, tracks: semanticSubtitleTracks(), remember: remember)
+        subtitlePolicy = subtitlePreferences.selection
         subtitleSelection = subtitlePolicy.primary
         secondarySubtitleSelection = subtitlePolicy.secondary
         clearSubtitleOutput(); onTick?()
@@ -721,7 +876,7 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         let sampleOpen = openID
         if !seeking { position = Self.finite(player.currentPlaybackTime) }
         duration = Self.finite(player.duration)
-        bufferedPosition = max(position, Self.finite(player.playableTime))
+        bufferedPosition = seeking ? position : max(position, Self.finite(player.playableTime))
         presentationSize = Self.pictureSize(player)
         hasPicture = player.videoOutput?.pixelBuffer != nil || (player.isReadyToPlay && player.tracks(mediaType: .video).isEmpty)
         if hasPicture { hasPresentedPicture = true }
@@ -738,45 +893,17 @@ struct KSPlaybackChapter: Identifiable, Equatable {
             bitrate = Double((player.dynamicInfo?.audioBitrate ?? 0) + (player.dynamicInfo?.videoBitrate ?? 0))
             frameRate = Self.finite(player.dynamicInfo?.displayFPS ?? 0)
             refreshPlaybackInfo()
-        }
-        #if DEBUG
-        let diagnosticTime = ProcessInfo.processInfo.systemUptime
-        if diagnosticTime >= nextRenderDiagnostic {
-            nextRenderDiagnostic = diagnosticTime + 3
-            let output = player.videoOutput
-            let buffer = output?.pixelBuffer?.cvPixelBuffer
-            var values: [Int] = []
-            var pixelFormat: OSType = 0
-            if let buffer {
-                pixelFormat = CVPixelBufferGetPixelFormatType(buffer)
-                CVPixelBufferLockBaseAddress(buffer, .readOnly)
-                defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-                let planar = CVPixelBufferIsPlanar(buffer)
-                let width = planar ? CVPixelBufferGetWidthOfPlane(buffer, 0) : CVPixelBufferGetWidth(buffer)
-                let height = planar ? CVPixelBufferGetHeightOfPlane(buffer, 0) : CVPixelBufferGetHeight(buffer)
-                let stride = planar ? CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) : CVPixelBufferGetBytesPerRow(buffer)
-                let base = planar ? CVPixelBufferGetBaseAddressOfPlane(buffer, 0) : CVPixelBufferGetBaseAddress(buffer)
-                if let base, width > 0, height > 0, stride > 0 {
-                    let depth = output?.pixelBuffer?.bitDepth ?? 8
-                    for row in 1...4 { for column in 1...4 {
-                        let x = min(width - 1, width * column / 5), y = min(height - 1, height * row / 5)
-                        let pixel = base.advanced(by: y * stride)
-                        if planar && depth > 8 { values.append(Int(pixel.assumingMemoryBound(to: UInt16.self)[x])) }
-                        else if planar { values.append(Int(pixel.assumingMemoryBound(to: UInt8.self)[x])) }
-                    } }
-                }
+            // Sample existing counters without pausing the app or inspecting
+            // pixel data. Submitted FPS describes the renderer's accepted
+            // pictures, not the source's advertised rate or panel scanout.
+            if hasPresentedPicture, wantsPlaying, !backgroundSuspended,
+               sampleTime >= nextPlaybackPerformanceSample {
+                nextPlaybackPerformanceSample = sampleTime + 10
+                let info = player.dynamicInfo
+                Diagnostics.shared.record(.info, "player.performance",
+                    "input=\(openID.uuidString.prefix(8)) time=\(position) picture=\(Self.finite(player.displayedVideoTime)) submittedFPS=\(frameRate) sourceFPS=\(playbackInfo.frameRate ?? 0) avDiff=\(Self.signedFinite(info?.audioVideoSyncDiff ?? 0)) droppedFrames=\(info?.droppedVideoFrameCount ?? 0) droppedPackets=\(info?.droppedVideoPacketCount ?? 0) buffering=\(buffering) seeking=\(seeking) seekSequence=\(seekSequence) rate=\(speed) buffered=\(bufferedPosition) bytes=\(bytesRead)")
             }
-            let layer = output?.displayLayer
-            let viewBounds = player.view?.bounds ?? .zero
-            let windowBounds = player.view?.window?.bounds ?? .zero
-            let layerBounds = layer?.bounds ?? .zero
-            let minimum = values.min() ?? -1, maximum = values.max() ?? -1
-            Diagnostics.shared.record(.debug, "player.render", "position=\(position) picture=\(player.displayedVideoTime) ready=\(player.isReadyToPlay) load=\(player.loadState) format=\(pixelFormat) buffer=\(buffer.map { "\(CVPixelBufferGetWidth($0))x\(CVPixelBufferGetHeight($0))" } ?? "none") luma16=\(minimum)...\(maximum) fps=\(frameRate) view=\(viewBounds) window=\(windowBounds) layer=\(layerBounds) layerState=\(layer?.status.rawValue ?? -1) layerError=\(layer?.error.map { ($0 as NSError).code } ?? 0) surfaceHidden=\(player.view?.isHidden ?? true)")
-            Diagnostics.shared.record(.debug, "player.render", player.renderDiagnostic)
-            let subtitlePair = resolvedSubtitleTracks(player)
-            Diagnostics.shared.record(.debug, "player.subtitle", "selected=\(subtitlePair.primary ?? "none")/\(subtitlePair.secondary ?? "none") sampleTime=\(displayPosition - subtitleDelay) lines=\(subtitleLines.count)/\(secondarySubtitleLines.count) chars=\(subtitleLines.reduce(0) { $0 + $1.count }) \(player.subtitleDiagnostic)")
         }
-        #endif
         if let options {
             for (stage, value) in [("open", options.openTime), ("streams", options.findTime), ("video-decode", options.decodeVideoTime)] where value > 0 {
                 if startupStages.insert(stage).inserted {
@@ -794,15 +921,36 @@ struct KSPlaybackChapter: Identifiable, Equatable {
             failVideo("视频没有输出可显示的画面，请切换解码方式或线路。")
         }
         guard core === player, openID == sampleOpen else { return }
+        sampleForegroundOutput(now: sampleTime, player: player)
+        guard core === player, openID == sampleOpen else { return }
         sampleLiveOutput(now: sampleTime, player: player)
         // A live failure may synchronously replace the session's input/line.
         guard core === player, openID == sampleOpen else { return }
         let pip = pipController
         if observedPiP !== pip { observedPiP = pip; renderingRevision = UUID() }
         sampleSubtitles(player)
-        synchronizePictureInPictureClock()
+        // PiP entry primes its layer from the latest frame. During inline
+        // playback, explicit transport changes own the PiP clock.
+        if pip?.isPictureInPictureActive == true { synchronizePictureInPictureClock() }
         onTick?()
         if pictureInPictureActive, !seeking, paused || buffering { pipPresenter?.refreshPaused() }
+    }
+    private func sampleForegroundOutput(now: TimeInterval, player: KSMEPlayer) {
+        guard options?.isLiveStreaming != true, !failedVideo else { return }
+        let selectedVideo = videoSelection != "no" && tracks.contains { $0.kind == .video && $0.selected }
+        guard let failure = foregroundRecovery.update(now: now,
+            active: UIApplication.shared.applicationState == .active || pictureInPictureActive,
+            ready: isReady, playing: !paused && !backgroundSuspended, seeking: seeking,
+            outputTime: selectedVideo ? player.displayedVideoTime : position,
+            position: position, bufferedPosition: bufferedPosition) else { return }
+        if failure == .video {
+            failVideo("返回应用后视频画面未恢复，正在尝试恢复播放。")
+        } else {
+            // Keep the latest play intent and let the existing connection retry
+            // rebuild its native input/address once the read deadline expires.
+            player.pause()
+            onFinish?(URLError(.networkConnectionLost))
+        }
     }
     private func sampleLiveOutput(now: TimeInterval, player: KSMEPlayer) {
         guard options?.isLiveStreaming == true, !failedVideo else { return }
@@ -854,18 +1002,22 @@ struct KSPlaybackChapter: Identifiable, Equatable {
             if info.subtitleID == pair.primary { primary = parts; primaryTime = time - info.delay }
             else if info.subtitleID == pair.secondary { secondary = parts; secondaryTime = time - info.delay }
         }
-        // Primary external documents belong to SubtitleCues, which preserves its authored ASS
-        // rendering and timing. Only the secondary external slot is rendered by this engine.
+        // External text keeps SubtitleCues' controls; full ASS uses the same
+        // authored bitmap renderer in both slots and in PiP.
+        if let id = pair.primary, let external = externalSubtitleDocuments[id] {
+            primaryTime = Double(external.timing.source(at: pictureTime)) / 1_000_000
+        }
         if let id = pair.secondary, let external = externalSubtitleDocuments[id] {
             secondaryTime = Double(external.timing.source(at: pictureTime)) / 1_000_000
-            secondary = external.parts(at: secondaryTime)
         }
-        func bitmaps(_ parts: [SubtitlePart]) -> [KSPlaybackSubtitleBitmap] {
-            parts.enumerated().compactMap { index, part in
+        func bitmaps(_ parts: [SubtitlePart], trackID: String?) -> [KSPlaybackSubtitleBitmap] {
+            let codec = subtitleTracks.first { String($0.trackID) == trackID }.flatMap { ($0 as? FFmpegAssetTrack)?.codecName.lowercased() }
+            let isPGS = codec == "hdmv_pgs_subtitle" || codec == "pgs"
+            return parts.enumerated().compactMap { index, part in
                 let canvas = part.canvasSize
                 let validCanvas = canvas.width.isFinite && canvas.height.isFinite && canvas.width > 0 && canvas.height > 0
                 return part.image.map { KSPlaybackSubtitleBitmap(id: index, image: $0, origin: part.origin,
-                    canvasSize: validCanvas ? canvas : presentationSize) }
+                    canvasSize: validCanvas ? canvas : presentationSize, isPGS: isPGS) }
             }
         }
         func isASS(_ id: String?) -> Bool {
@@ -874,6 +1026,29 @@ struct KSPlaybackChapter: Identifiable, Equatable {
                   let codec = (track as? FFmpegAssetTrack)?.codecName.lowercased() else { return false }
             return codec == "ass" || codec == "ssa"
         }
+        let overrideASS = SubtitleStyle.load().overrideAssStyle
+        func renderASS(_ renderer: LibASSSubtitleRenderer, id: String?, time: Double) -> [KSPlaybackSubtitleBitmap]? {
+            guard !overrideASS, let id, isASS(id) else { renderer.reset(); return nil }
+            if let external = externalSubtitleDocuments[id] {
+                return renderer.render(document: external.document, time: time, pictureSize: presentationSize)
+            }
+            guard let track = subtitleTracks.first(where: { String($0.trackID) == id }) as? FFmpegAssetTrack else {
+                renderer.reset(); return nil
+            }
+            return renderer.render(track: track, time: time, pictureSize: presentationSize)
+        }
+        let primaryASS = renderASS(primaryASSRenderer, id: pair.primary, time: primaryTime)
+        let secondaryASS = renderASS(secondaryASSRenderer, id: pair.secondary, time: secondaryTime)
+        // Text for translation and style overrides comes from the parsed plain cues. Build
+        // attributed fallback only if libass could not open an authored external track.
+        if let id = pair.primary, let external = externalSubtitleDocuments[id] {
+            primary = external.parts(at: primaryTime, attributedFallback: !overrideASS && primaryASS == nil)
+        }
+        if let id = pair.secondary, let external = externalSubtitleDocuments[id] {
+            secondary = external.parts(at: secondaryTime, attributedFallback: !overrideASS && secondaryASS == nil)
+        }
+        if subtitleASSRendered != (primaryASS != nil) { subtitleASSRendered = primaryASS != nil }
+        if secondarySubtitleASSRendered != (secondaryASS != nil) { secondarySubtitleASSRendered = secondaryASS != nil }
         let primarySnapshot = KSPlaybackSubtitleOutputSnapshot(trackID: pair.primary, pictureSize: presentationSize,
                                                               styled: isASS(pair.primary), parts: primary)
         let secondarySnapshot = KSPlaybackSubtitleOutputSnapshot(trackID: pair.secondary, pictureSize: presentationSize,
@@ -890,7 +1065,6 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         if primarySnapshot != primarySubtitleOutputSnapshot {
             subtitleLines = SubtitleStyle.lines(primary.compactMap { $0.text?.string })
             subtitleImages = primary.compactMap(\.image)
-            subtitleBitmaps = bitmaps(primary)
             // KS SubtitlePart equality compares only start/end. A replacement
             // ASS cue can have the same times but a different styled text/image.
             if primarySnapshot.styled || !subtitleStyledParts.isEmpty {
@@ -901,15 +1075,22 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         if secondarySnapshot != secondarySubtitleOutputSnapshot {
             secondarySubtitleLines = SubtitleStyle.lines(secondary.compactMap { $0.text?.string })
             secondarySubtitleImages = secondary.compactMap(\.image)
-            secondarySubtitleBitmaps = bitmaps(secondary)
             if secondarySnapshot.styled || !secondarySubtitleStyledParts.isEmpty {
                 withMutation(keyPath: \.secondarySubtitleStyledParts) { secondarySubtitleStyledParts = secondarySnapshot.styled ? secondary : [] }
             }
             secondarySubtitleOutputSnapshot = secondarySnapshot
         }
+        // libass's change detector owns animated frames, independently of the
+        // attributed fallback's cue identity (karaoke/clip/transform may change
+        // while every SubtitlePart remains identical).
+        let mainImages = primaryASS ?? bitmaps(primary, trackID: pair.primary)
+        let secondImages = secondaryASS ?? bitmaps(secondary, trackID: pair.secondary)
+        if subtitleBitmaps != mainImages { subtitleBitmaps = mainImages }
+        if secondarySubtitleBitmaps != secondImages { secondarySubtitleBitmaps = secondImages }
     }
     private func clearSubtitleOutput() {
         primarySubtitleOutputSnapshot = nil; secondarySubtitleOutputSnapshot = nil
+        subtitleASSRendered = false; secondarySubtitleASSRendered = false
         subtitleSourceTime = 0; secondarySubtitleSourceTime = 0
         subtitleLines = []; subtitleImages = []; subtitleBitmaps = []; subtitleStyledParts = []
         secondarySubtitleLines = []; secondarySubtitleImages = []; secondarySubtitleBitmaps = []; secondarySubtitleStyledParts = []
@@ -918,6 +1099,9 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         guard let player = core else { return }
         nextPlaybackInfoSample = 0
         let subtitleTracks = player.tracks(mediaType: .subtitle)
+        subtitlePreferences.restore(tracks: semanticSubtitleTracks())
+        subtitlePolicy = subtitlePreferences.selection
+        subtitleSelection = subtitlePolicy.primary; secondarySubtitleSelection = subtitlePolicy.secondary
         if defaultTracks[KSPlaybackTrack.Kind.subtitle.rawValue] == nil,
            let first = subtitleTracks.first(where: { $0.isEnabled }) ?? subtitleTracks.first {
             defaultTracks[KSPlaybackTrack.Kind.subtitle.rawValue] = String(first.trackID)
@@ -931,10 +1115,20 @@ struct KSPlaybackChapter: Identifiable, Equatable {
                 KSPlaybackTrack(id: String(track.trackID), kind: kind, title: track.name,
                                 codec: (track as? FFmpegAssetTrack)?.codecName,
                                 language: track.languageCode,
-                                selected: kind == .subtitle ? String(track.trackID) == subtitlePair.primary : track.isEnabled,
+                                selected: kind == .subtitle ? String(track.trackID) == subtitlePair.primary
+                                    : track.isEnabled && (kind == .video ? videoSelection : audioSelection) != "no",
                                 width: kind == .video && track.naturalSize.width > 0 ? Int(track.naturalSize.width) : nil,
                                 height: kind == .video && track.naturalSize.height > 0 ? Int(track.naturalSize.height) : nil)
             }
+        }
+        // Selection IDs describe the output actually enabled by the decoder,
+        // including its initial/default choice and fallback after a reopen.
+        // Keep the request while a newly opened player has no tracks yet.
+        if videoSelection != "no", let active = tracks.first(where: { $0.kind == .video && $0.selected }) {
+            videoSelection = active.id
+        }
+        if audioSelection != "no", let active = tracks.first(where: { $0.kind == .audio && $0.selected }) {
+            audioSelection = active.id
         }
         tracks += externalSubtitleOrder.compactMap { id in
             guard let external = externalSubtitleDocuments[id] else { return nil }
@@ -958,6 +1152,9 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         info.hardwareDecoding = currentDecoder.contains("VideoToolbox") ? true : currentDecoder == "FFmpeg software" ? false : nil
         info.audioCodec = audio?.formatDescription.map(CMFormatDescriptionGetMediaSubType)
         info.dolbyVisionProfile = video?.dovi.map { Int($0.dv_profile) }
+        if (video as? FFmpegAssetTrack)?.usesHDR10BaseForRetimedDolbyVision == true {
+            info.droppedDolbyVisionProfile = 7
+        }
         // Media specifications describe the source; sampled presentation FPS
         // is telemetry and fluctuates even when the same source plays normally.
         let sourceFrameRate = video.map { Double($0.nominalFrameRate) }
@@ -972,10 +1169,17 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         info.bitrate = bitrate > 0 ? bitrate : nil
         if info != playbackInfo { playbackInfo = info }
     }
+    func updateThumbnailCoverage(_ ranges: [ClosedRange<Double>], invalidating: Bool = false) {
+        if thumbnailReader?.updateCoverage(ranges, invalidating: invalidating) == true { thumbnailInvalidation = UUID() }
+    }
+    func isCurrentThumbnail(_ image: CGImage) -> Bool {
+        _ = thumbnailInvalidation
+        return thumbnailReader?.isCurrent(image) == true
+    }
     func thumbnail(at time: Double) async -> CGImage? {
         guard time.isFinite, time >= 0, let reader = thumbnailReader, let identity = mediaID else { return nil }
         let image = await reader.image(at: time)
-        guard mediaID == identity, thumbnailReader === reader else { return nil }
+        guard mediaID == identity, thumbnailReader === reader, let image, reader.isCurrent(image) else { return nil }
         return image
     }
     func setDiscChapters(_ chapters: [KSPlaybackChapter]) {
@@ -983,6 +1187,7 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         if !chapters.isEmpty { self.chapters = chapters }
     }
     private static func finite(_ value: Double) -> Double { value.isFinite ? max(0, value) : 0 }
+    private static func signedFinite(_ value: Double) -> Double { value.isFinite ? value : 0 }
     var failureDiagnostic: String {
         let layer = core?.videoOutput?.displayLayer
         return "decoder=\(currentDecoder) ready=\(isReady) picture=\(hasPicture) everPicture=\(hasPresentedPicture) time=\(position) displayed=\(displayPosition) seeking=\(seeking) playing=\(wantsPlaying) backgroundHeld=\(backgroundSuspended) bytes=\(bytesRead) size=\(presentationSize) layer=\(layer?.status.rawValue ?? -1) layerCode=\(layer?.error.map { ($0 as NSError).code } ?? 0)"
@@ -1006,6 +1211,7 @@ struct KSPlaybackChapter: Identifiable, Equatable {
         renderingRevision = UUID(); onReady?()
         guard owns(player), openID == activeOpen else { return }
         if wantsPlaying, !seeking, !backgroundSuspended { core?.play() }
+        core?.pictureInPicturePausedOverride = nil
     }
     func changeLoadState(player: some MediaPlayerProtocol) { if owns(player) { sample() } }
     func changeBuffering(player: some MediaPlayerProtocol, progress: Int) { if owns(player) { sample() } }

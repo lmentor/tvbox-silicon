@@ -2,6 +2,7 @@
 // patch here: workers do not inherit modifications to the host's globals.
 import http from 'node:http';
 import fs from 'node:fs';
+import path from 'node:path';
 import { createRequire } from 'node:module';
 import { parentPort, workerData } from 'node:worker_threads';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -116,7 +117,12 @@ try {
     try {
         const file = bundle.replace(/\.js$/, '.config.js');
         const response = local ? null : await request(api.replace(/\.js(?=$|[?#])/, '.config.js'), { timeout: 20_000 });
-        const text = local ? fs.readFileSync(file, 'utf8') : response.status === 200 ? response.text : '';
+        const manifest = path.join(path.dirname(bundle), 'manifest.json');
+        // The importer lists the exact published files. Standalone bundles start
+        // with empty settings; a missing config listed in the manifest still fails.
+        const hasConfig = local && (!fs.existsSync(manifest) ||
+            Object.hasOwn(JSON.parse(fs.readFileSync(manifest, 'utf8')).sha256, 'index.config.js'));
+        const text = local ? (hasConfig ? fs.readFileSync(file, 'utf8') : '') : response.status === 200 ? response.text : '';
         if (text) {
             if (!local) fs.writeFileSync(file, text);
             delete require.cache[file];
@@ -124,7 +130,7 @@ try {
             config = module?.default ?? module ?? {};
         }
     } catch (error) {
-        if (local) throw error; // A verified local sibling config remains mandatory.
+        if (local) throw error;
         log('CATPAW_CONFIG', thrownText(error));
     }
     const exports = loadPanPasswordBundle(bundle);

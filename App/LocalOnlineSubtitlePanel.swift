@@ -42,7 +42,8 @@ struct LocalOnlineSubtitlePanel: View {
                 #endif
                 HStack {
                     #if os(iOS)
-                    TextField("片名或剧集", text: $query).textFieldStyle(LocalGlassTextFieldStyle()).onSubmit { search() }
+                    TextField("片名或剧集", text: $query)
+                        .textFieldStyle(LocalGlassTextFieldStyle()).submitLabel(.search).onSubmit(search)
                     #else
                     TextField("片名或剧集", text: $query).textFieldStyle(.roundedBorder).onSubmit { search() }
                     #endif
@@ -144,7 +145,10 @@ struct LocalOnlineSubtitlePanel: View {
     }
     private func search() {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !busy, !text.isEmpty else { return }
+        #if os(iOS)
+        dismissAppKeyboard()
+        #endif
         run { scope in
             try await LocalMediaServiceSettings.apply()
             try Task.checkCancellation()

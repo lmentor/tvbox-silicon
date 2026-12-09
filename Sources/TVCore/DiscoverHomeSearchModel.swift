@@ -36,6 +36,7 @@ import Perception
     }
 
     public func suggest(_ query: String, using read: @escaping @Sendable (String) async throws -> [TMDBCatalog.Item] = DiscoverHomeSearchModel.search) async {
+        guard !Task.isCancelled else { return }
         suggestionGeneration += 1
         let own = suggestionGeneration, value = query.trimmingCharacters(in: .whitespacesAndNewlines)
         suggestions = []; suggesting = false
@@ -53,6 +54,7 @@ import Perception
     }
 
     public func submit(_ query: String, using read: @escaping @Sendable (String) async throws -> [TMDBCatalog.Item] = DiscoverHomeSearchModel.search) async {
+        guard !Task.isCancelled else { return }
         let value = String(query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
         guard !value.isEmpty else { return }
         generation += 1; suggestionGeneration += 1

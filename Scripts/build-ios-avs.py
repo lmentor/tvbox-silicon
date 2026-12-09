@@ -193,8 +193,8 @@ def build(prefix: Path, sdk_name: str, arch: str, jobs: int) -> None:
         # Force every object into a disposable image so missing dependencies fail now.
         run([cxx, '-target', target, '-isysroot', sdk, '-dynamiclib', '-Wl,-all_load',
              partial / 'lib/libdavs2.a', partial / 'lib/libuavs3d.a', '-lm',
-             '-o', work / 'dependency-link.dylib'], log=work / 'logs/dependency-link.log')
-        dependencies = run(['otool', '-L', work / 'dependency-link.dylib'])
+             '-o', work / 'link-probe.dylib'], log=work / 'logs/link-probe.log')
+        dependencies = run(['otool', '-L', work / 'link-probe.dylib'])
         for line in dependencies.splitlines()[2:]:
             dependency = line.strip().split(' ', 1)[0]
             if dependency not in ['/usr/lib/libc++.1.dylib', '/usr/lib/libSystem.B.dylib']:

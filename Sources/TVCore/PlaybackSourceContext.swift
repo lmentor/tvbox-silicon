@@ -7,6 +7,7 @@ public enum PlaybackSourceContext {
         if fields["isLive"] == .bool(true) || fields["live"] == .bool(true) || fields["type"]?.string == "live" { return true }
         if group == "直播线路" { return true }
         let path = URLComponents(string: route)?.path ?? route
-        return path.range(of: #"(?:^|/)spider/(?:live|live2vod)(?:/|$)"#, options: .regularExpression) != nil
+        return path.range(of: #"(?:^|/)spider/(?:live|live2vod|huya)(?:/|$)"#, options: .regularExpression) != nil
+            || path.range(of: #"(?:^|/)huya\.(?:js|mjs|py)$"#, options: .regularExpression) != nil
     }
 }

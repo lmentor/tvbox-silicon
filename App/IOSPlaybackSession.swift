@@ -59,6 +59,8 @@ import TVCore
     @PerceptionIgnored private var recoveryAttempts = 0
     @PerceptionIgnored private var decoderRecoveryAttempts = 0
     @PerceptionIgnored private var lastRecovery: Date?
+    @PerceptionIgnored private var liveRoomRecovery = LiveRoomRecovery()
+    @PerceptionIgnored private var liveMaintenance: Task<Void, Never>?
     @PerceptionIgnored private var deferredVideoRecovery: (generation: UUID, input: UUID, failure: KSPlaybackFailure,
                                                           position: Double, timeline: Int)?
     var onPlaybackEnded: (() -> Void)?
@@ -76,6 +78,9 @@ import TVCore
     @PerceptionIgnored private var preparation: Task<Void, Never>?
     @PerceptionIgnored private var sampler: Task<Void, Never>?
     @PerceptionIgnored private var transferTicker: Task<Void, Never>?
+    @PerceptionIgnored private var cacheDisplayOwner: String?
+    @PerceptionIgnored private var cacheDisplayRevision = UUID()
+    @PerceptionIgnored private var lastCacheSample: TimeInterval?
     @PerceptionIgnored private var runtimePinTask: Task<Void, Never>?
     @PerceptionIgnored private var runtimePinnedURLs = Set<URL>()
     @PerceptionIgnored private var enhancementTicker: Task<Void, Never>?
@@ -83,9 +88,16 @@ import TVCore
     @PerceptionIgnored private var discSelection: Task<Void, Never>?
     @PerceptionIgnored private var discSelectionID = UUID()
     private(set) var selectingDiscTitle = false
+    var castChannel: Channel? { playing }
     var currentPlaybackURL: URL? { _ = engine.mediaID; return currentPrepared?.url }
     var currentPlaybackHeaders: [String: String] { _ = engine.mediaID; return currentPrepared?.headers ?? [:] }
     var currentAudioSamplingUsesSeparateInput: Bool { _ = engine.mediaID; return currentPrepared?.audioURL != nil }
+    var currentAudioSamplingIsHLS: Bool { _ = engine.mediaID; return currentPrepared?.audioURL == nil && currentPrepared?.isHLS == true }
+    var currentAudioSamplingDisc: DiscPlaybackResource? {
+        _ = engine.mediaID
+        guard let prepared = currentPrepared, prepared.audioURL == nil else { return nil }
+        return prepared.disc
+    }
     var currentAudioSamplingURL: URL? {
         _ = engine.mediaID
         guard let prepared = currentPrepared else { return nil }
@@ -108,16 +120,19 @@ import TVCore
     @PerceptionIgnored private var playing: Channel?
     /// The request handed to the cover stays stable while decoder/disc/quality changes can
     /// replace the session's working source descriptor.
-    @PerceptionIgnored private var presentedChannel: Channel?
+    private var presentedChannel: Channel?
+    func presents(_ channel: Channel) -> Bool { presentedChannel == channel }
     @PerceptionIgnored private var sourceChannel: Channel?
     @PerceptionIgnored private var historyContext: PlaybackHistoryContext?
     @PerceptionIgnored private var pendingResume: Double?
+    @PerceptionIgnored private var directResumeTarget: Double?
     @PerceptionIgnored private var restoringPosition = false
     @PerceptionIgnored private var skipScope: String?
     @PerceptionIgnored private var skipPass = EpisodeSkipPass()
     @PerceptionIgnored private var editingSkip = false
     @PerceptionIgnored private var resumeAfterEditing = false
     @PerceptionIgnored private var seekingSegment = false
+    @PerceptionIgnored private var skipTicker: Task<Void, Never>?
     @PerceptionIgnored private var automatic: URL?
     @PerceptionIgnored private var currentPrepared: Prepared?
     private var sourceDanmaku: [Danmaku] = []
@@ -186,11 +201,9 @@ import TVCore
     }
     init() {
         enhancer = VideoEnhancer(player: player)
-        externalSubtitles.cues = subtitles
         catalogDanmaku.nativeSourceReload = { [weak self] in await self?.loadSourceDanmaku() }
         externalSubtitles.engine = engine
         externalSubtitles.changed = { [weak self] in self?.updateSubtitles() }
-        subtitles.nativeChosen = { [weak self] in self?.externalSubtitles.nativeChosen() }
         engine.onReady = { [weak self] in self?.ready() }
         engine.onTick = { [weak self] in self?.updatePictureState(); self?.updateSubtitles() }
         engine.onFinish = { [weak self] error in self?.finished(error) }
@@ -210,20 +223,17 @@ import TVCore
                 }
             },
         ]
-        engine.pictureInPictureSubtitleProvider = { [weak self] time in
+        engine.pictureInPictureSubtitleProvider = { [weak self] _ in
             guard let self else { return (PlayerSubtitlePresentation(), PlayerSubtitlePresentation()) }
-            self.subtitles.updateKS(lines: self.engine.subtitleLines, pictureSize: self.engine.presentationSize)
-            self.subtitles.advance(to: time)
-            let external = self.externalSubtitles.document != nil
-            let primary = PlayerSubtitlePresentation(lines: self.subtitles.lines,
-                styledParts: external ? self.subtitles.styledParts : self.engine.subtitleStyledParts,
-                sourceTime: external ? self.subtitles.styledSourceTime : self.engine.subtitleSourceTime,
-                bitmaps: self.engine.subtitleBitmaps)
+            let primary = PlayerSubtitlePresentation(lines: self.engine.subtitleLines,
+                styledParts: self.engine.subtitleStyledParts, sourceTime: self.engine.subtitleSourceTime,
+                bitmaps: self.engine.subtitleBitmaps, rendersASS: self.engine.subtitleASSRendered)
             let usesAI = !self.aiSubtitles.lines.isEmpty
             let secondary = PlayerSubtitlePresentation(lines: usesAI ? self.aiSubtitles.lines : self.engine.secondarySubtitleLines,
                 styledParts: usesAI ? [] : self.engine.secondarySubtitleStyledParts,
                 sourceTime: self.engine.secondarySubtitleSourceTime,
-                bitmaps: usesAI ? [] : self.engine.secondarySubtitleBitmaps)
+                bitmaps: usesAI ? [] : self.engine.secondarySubtitleBitmaps,
+                rendersASS: !usesAI && self.engine.secondarySubtitleASSRendered)
             return (primary, secondary)
         }
         activeObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -234,9 +244,17 @@ import TVCore
         }
         videoCacheObserver = NotificationCenter.default.addObserver(forName: MobileMediaServices.videoCacheChanged,
             object: nil, queue: .main) { [weak self] notification in
-            let enabled = notification.userInfo?["enabled"] as? Bool ?? false
-            Task { @MainActor [weak self] in
+            let enabled = notification.userInfo?["enabled"] as? Bool
+            let cleared = notification.userInfo?["cleared"] as? Bool == true
+            MainActor.assumeIsolated {
                 guard let self else { return }
+                if cleared {
+                    self.invalidateCacheDisplay()
+                    return
+                }
+                guard let enabled, UserDefaults.standard.bool(forKey: "local.videoCache.enabled") == enabled else { return }
+                if enabled { self.cacheDisplayRevision = UUID() }
+                else { self.invalidateCacheDisplay() }
                 self.needsVideoCacheActivation = enabled
                 if enabled { self.activateVideoCache() }
                 else { self.cachePreparationID = UUID(); self.cachePreparation?.cancel(); self.cachePreparation = nil }
@@ -306,14 +324,12 @@ import TVCore
             } else if let choice = IPTVPlayback(reference: channel, id: id) {
                 startIPTV(choice, reference: channel)
             } else {
-                stop()
-                sourceChannel = channel
-                error = "此频道的直播来源已停用、已移除或没有可用线路。"
-                loading = false
+                restoreMissingIPTV(channel, id: id)
             }
             return
         }
-        stop()
+        let preservesPiP = engine.pictureInPictureActive
+        stop(preservingPictureInPicture: preservesPiP)
         begin(channel); sourceChannel = channel; presentedChannel = channel
         let active = generation
         preparation = Task { [weak self] in
@@ -334,7 +350,7 @@ import TVCore
                 let sourceQualities = PlaybackQualityRegistry.qualities(for: channel.url)
                 self.qualities = sourceQualities.isEmpty ? liveQualities : sourceQualities
                 self.quality = PlaybackQualityRegistry.selected(for: channel.url) ?? liveQuality
-                self.open(prepared, channel: next)
+                self.open(prepared, channel: next, preservingPictureInPicture: preservesPiP)
                 self.externalSubtitles.begin(next, playing: prepared.url)
                 self.mediaEnhancements.begin(channel: channel, sessionID: active.uuidString.lowercased(), engine: self.engine)
                 self.startSampler(generation: active)
@@ -344,6 +360,32 @@ import TVCore
                 self.error = error.localizedDescription; self.loading = false
                 Diagnostics.shared.failure("player", "KS prepare", error)
             }
+        }
+    }
+    private func restoreMissingIPTV(_ channel: Channel, id: String) {
+        stop()
+        begin(channel); sourceChannel = channel; presentedChannel = channel; activeChannelID = channel.id
+        steps = ["正在加载收藏频道的直播来源"]
+        let active = generation
+        preparation = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.generation == active { self.preparation = nil } }
+            var refreshFailure: Error?
+            do {
+                // Restored references contain stable station IDs. Remote
+                // catalog contents are intentionally fetched on first use.
+                try await IPTVLibrary.shared.refreshMissingAfterBackup()
+            } catch { refreshFailure = error }
+            guard self.generation == active, !Task.isCancelled else { return }
+            // Another restored subscription may have failed while the source
+            // owning this favorite loaded successfully.
+            guard let choice = IPTVPlayback(reference: channel, id: id) else {
+                self.error = refreshFailure?.localizedDescription ?? "此频道的直播来源已停用、已移除或没有可用线路。"
+                self.loading = false
+                return
+            }
+            self.preparation = nil
+            self.startIPTV(choice, reference: channel)
         }
     }
     func chooseIPTVLine(_ index: Int) {
@@ -560,6 +602,7 @@ import TVCore
         historyContext = channel.historyContext; requestedResumePosition = channel.resumePosition
         // Zero is an explicit restart. It must never become a lookup of the previous history.
         pendingResume = channel.resumePosition.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        directResumeTarget = nil
         restoringPosition = false; restoredPosition = nil
         skipScope = channel.skipScope ?? channel.historyContext?.id ?? "direct:" + channel.id
         skipSettings = skipScope.map { EpisodeSkipSettings.load(scope: $0, defaults: skipDefaults) } ?? EpisodeSkipSettings()
@@ -573,7 +616,8 @@ import TVCore
         ErrorReports.shared.playing(live: isLive, format: channel.playback?.format.isEmpty == false ? channel.playback!.format : channel.url.pathExtension,
                                     source: source, danmaku: catalogDanmaku.enabled, sharper: false)
     }
-    private func open(_ prepared: Prepared, channel: Channel, selections: KSPlaybackSelections? = nil) {
+    private func open(_ prepared: Prepared, channel: Channel, selections: KSPlaybackSelections? = nil,
+                      preservingPictureInPicture: Bool = false) {
         settleSleepBeforeReopen()
         let pauseForSleep = consumeSleepPause()
         updateRuntimePlaybackPins(Set([channel.url, prepared.url, prepared.audioURL].compactMap { $0 }))
@@ -584,16 +628,28 @@ import TVCore
             try AVAudioSession.sharedInstance().setActive(true)
         } catch { Diagnostics.shared.failure("player", "KS audio session", error) }
         let descriptor = channel.playback
-        steps = ["正在连接视频", "等待第一帧画面"]
+        directResumeTarget = nil
+        var directStartTime = 0.0
+        if let disc = prepared.disc, disc.duration > 0, let requested = pendingResume,
+           let target = PlaybackHistoryEntry.resumeTarget(requested, duration: disc.duration) {
+            directStartTime = target
+            directResumeTarget = target
+            pendingResume = nil
+        }
+        steps = [directStartTime > 0 ? "正在恢复播放进度" : "正在连接视频", "等待第一帧画面"]
         Diagnostics.shared.record(.info, "player.startup", "stage=prepared elapsed=\(Date().timeIntervalSince(preparationStarted)) live=\(isLive) format=\(descriptor?.format ?? "")")
         engine.open(url: prepared.url, headers: prepared.headers, mediaID: generation.uuidString,
-                    format: prepared.disc == nil ? descriptor?.format : "mpegts", isLive: isLive,
+                    isHLS: prepared.isHLS,
+                    disc: prepared.disc, startTime: directStartTime, isLive: isLive,
                     audioURL: prepared.audioURL, audioHeaders: prepared.audioHeaders,
-                    cacheIOURL: prepared.cacheIOURL, audioCacheIOURL: prepared.audioCacheIOURL, selections: selections)
+                    cacheIOURL: prepared.cacheIOURL, audioCacheIOURL: prepared.audioCacheIOURL, selections: selections,
+                    preservingPictureInPicture: preservingPictureInPicture)
+        engine.configureSubtitlePreferences(scope: channel.skipScope ?? channel.historyContext?.id,
+                                            preservingSelection: selections != nil)
         if selections != nil { externalSubtitles.restoreAfterReopen(channel) }
         engine.speed = selectedSpeed
         if keepPausedAfterRestore || pauseForSleep { engine.pause() }
-        if let disc = prepared.disc {
+        if let disc = prepared.disc, disc.format == .bluray {
             engine.setDiscChapters(disc.chapters.enumerated().map { index, chapter in
                 KSPlaybackChapter(id: index, title: chapter.title, start: chapter.time,
                                   end: index + 1 < disc.chapters.count ? disc.chapters[index + 1].time : disc.duration)
@@ -661,6 +717,10 @@ import TVCore
                 self.keepPausedAfterRestore = false
             }
         } else {
+            if let target = directResumeTarget {
+                directResumeTarget = nil
+                restoredPosition = position > 0 ? position : target
+            }
             loading = false
             if editingSkip { engine.pause() }
             keepPausedAfterRestore = false
@@ -668,7 +728,6 @@ import TVCore
     }
     private func updateSubtitles() {
         subtitles.updateKS(lines: engine.subtitleLines, pictureSize: engine.presentationSize)
-        subtitles.advance(to: engine.displayPosition)
         aiSubtitles.tick()
     }
     private func updatePictureState() {
@@ -695,46 +754,99 @@ import TVCore
         }
         showsPicture = engine.hasPicture
     }
+    private func invalidateCacheDisplay() {
+        cacheDisplayRevision = UUID()
+        lastCacheSample = nil
+        cachedTimeRanges = []
+        engine.updateThumbnailCoverage([], invalidating: true)
+    }
     private func startSampler(generation active: UUID) {
+        liveMaintenance?.cancel(); liveMaintenance = nil
+        if isLive, iptv == nil, currentPrepared?.owner != nil {
+            liveMaintenance = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(90)) } catch { return }
+                    guard let self, self.generation == active else { return }
+                    guard UIApplication.shared.applicationState == .active || self.engine.pictureInPictureActive else { continue }
+                    await self.maintainLiveAddress(generation: active)
+                }
+            }
+        }
         sampler?.cancel()
+        skipTicker?.cancel()
         transferTicker?.cancel()
         enhancementTicker?.cancel()
         videoCacheUsage = nil; videoCacheStatus = nil
-        cachedTimeRanges = []
+        if cacheDisplayOwner != currentPrepared?.owner {
+            cacheDisplayOwner = currentPrepared?.owner
+            invalidateCacheDisplay()
+        }
         transferTicker = Task { [weak self] in
             var rate = PlaybackTransferRate()
-            var previousInput: UUID?, previousOrigin: Bool?
+            var previousInput: UUID?, previousCounter: String?
             var rateIdentity = UUID()
+            var nextTransferLog = 0.0
             while !Task.isCancelled {
                 guard let self, self.generation == active else { return }
                 let input = self.engine.inputRevision
                 let owner = self.currentPrepared?.owner
-                var bytes = self.engine.bytesRead, originStatistics = false
+                let revision = self.cacheDisplayRevision
                 let statistics: MobileMediaServices.VideoCacheStatistics?
                 if let owner { statistics = try? await MobileMediaServices.videoCacheStatistics(owner) }
                 else { statistics = nil }
-                if let statistics, !statistics.nativeFallback {
-                    bytes = statistics.networkBytes
-                    originStatistics = true
-                }
                 guard !Task.isCancelled, self.generation == active, self.engine.inputRevision == input,
                       self.currentPrepared?.owner == owner else { return }
+                guard revision == self.cacheDisplayRevision else { continue }
                 self.videoCacheUsage = statistics?.summary.usageText
-                self.cachedTimeRanges = statistics.map { self.engine.cachedTimeRanges($0.coverage) + $0.timeRanges } ?? []
+                let now = ProcessInfo.processInfo.systemUptime
+                if let statistics {
+                    let ranges = statistics.enabled && !statistics.nativeFallback
+                        ? self.engine.cachedTimeRanges(statistics.coverage) + statistics.timeRanges : []
+                    self.cachedTimeRanges = ranges
+                    self.lastCacheSample = now
+                    self.engine.updateThumbnailCoverage(ranges)
+                } else if self.lastCacheSample.map({ now - $0 >= 5 }) == true || owner == nil {
+                    // A brief statistics outage should not blink the disk ranges.
+                    // Never display an unverified snapshot indefinitely.
+                    self.cachedTimeRanges = []
+                    self.lastCacheSample = nil
+                    self.engine.updateThumbnailCoverage([])
+                }
                 if let statistics {
                     self.videoCacheStatus = statistics.statusText
                 } else if self.isLive {
                     self.videoCacheStatus = "直播不使用视频缓存"
-                } else if UserDefaults.standard.object(forKey: "local.videoCache.enabled") as? Bool == false {
+                } else if !UserDefaults.standard.bool(forKey: "local.videoCache.enabled") {
                     self.videoCacheStatus = "视频缓存已关闭"
                 } else {
                     self.videoCacheStatus = owner == nil ? "当前直接播放，未使用视频缓存" : "缓存状态暂不可用"
                 }
-                if previousInput != input || previousOrigin != originStatistics {
-                    rateIdentity = UUID(); previousInput = input; previousOrigin = originStatistics
+                let bytes: Int64, counter: String
+                if let disc = self.currentPrepared?.disc {
+                    var received = disc.networkBytesRead
+                    if let audio = self.currentPrepared?.audioURL, !audio.isFileURL, audio.host != nil {
+                        // The full demux counter also includes the primary title.
+                        received += min(max(0, self.engine.companionBytesRead), Int64.max - received)
+                    }
+                    bytes = received
+                    counter = "disc"
+                } else if let statistics, !statistics.nativeFallback {
+                    bytes = statistics.networkBytes
+                    counter = "cache"
+                } else {
+                    bytes = self.engine.bytesRead
+                    counter = "input"
                 }
-                self.transfer.bytesPerSecond = rate.sample(bytes: bytes, at: ProcessInfo.processInfo.systemUptime,
-                    identity: rateIdentity)
+                if previousInput != input || previousCounter != counter {
+                    rateIdentity = UUID(); previousInput = input; previousCounter = counter
+                    nextTransferLog = 0
+                }
+                self.transfer.received = bytes
+                self.transfer.bytesPerSecond = rate.sample(bytes: bytes, at: now, identity: rateIdentity)
+                if let speed = self.transfer.bytesPerSecond, now >= nextTransferLog {
+                    nextTransferLog = now + 10
+                    Diagnostics.shared.record(.info, "player.transfer", "input=\(input.uuidString.prefix(8)) counter=\(counter) received=\(bytes) demux=\(self.engine.bytesRead) bytesPerSecond=\(speed)")
+                }
                 try? await Task.sleep(for: .seconds(1))
             }
         }
@@ -746,6 +858,15 @@ import TVCore
                 try? await Task.sleep(for: .seconds(1))
             }
         }
+        // Keep skip decisions close to the actual boundary even at higher
+        // playback rates; metadata and provider work stay on the slower sampler.
+        skipTicker = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.generation == active else { return }
+                self.updateSkipping()
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
         sampler = Task { [weak self] in
             var ticks = 0
             while !Task.isCancelled {
@@ -753,8 +874,6 @@ import TVCore
                 self.buffering = self.engine.buffering
                 self.updatePictureState()
                 if self.needsVideoCacheActivation { self.activateVideoCache() }
-                let bytes = self.engine.bytesRead
-                self.transfer.received = bytes
                 self.transfer.required = self.engine.bitrate > 0 ? self.engine.bitrate / 8 : nil
                 if var throttle = self.throttle, !self.paused {
                     throttle.update(ahead: max(0, self.engine.bufferedPosition - self.position), waiting: self.buffering,
@@ -763,7 +882,6 @@ import TVCore
                 }
                 self.remoteSkip.tick(settings: self.skipSettings, duration: self.duration, chapters: self.engine.chapters,
                                      sessionID: self.mediaEnhancements.sessionID, ready: self.mediaEnhancements.serviceReady)
-                self.updateSkipping()
                 self.queueUpcomingIfDue()
                 ticks += 1
                 if ticks % 5 == 0 { self.saveHistory() }
@@ -772,18 +890,32 @@ import TVCore
         }
     }
     private func updateSkipping() {
+        remoteSkip.observeTimeline(time: position, revision: engine.timelineRevision,
+                                   automatic: seekingSegment || pendingResume != nil || restoringPosition)
         guard iptv == nil, !isLive, !sleepFade.isActive, !editingSkip, !seekingSegment, !engine.seeking, pendingResume == nil, !restoringPosition, engine.isReady else { return }
-        guard let action = remoteSkip.nextAction(time: position, duration: duration, playing: !paused && !buffering, enabled: skipSettings.enabled) else { return }
+        guard let action = remoteSkip.nextAction(time: position, duration: duration, playing: !paused && !engine.buffering, enabled: skipSettings.enabled) else { return }
         seekingSegment = true
         let active = generation
         engine.seek(to: action.target) { [weak self] success in
             guard let self, self.generation == active else { return }
             self.seekingSegment = false
+            self.remoteSkip.observeTimeline(time: self.position, revision: self.engine.timelineRevision, automatic: success)
             self.remoteSkip.complete(action, succeeded: success)
         }
     }
     private func finished(_ failure: Error?) {
         guard recovery == nil else { return }
+        // Live EOF and the output watchdog use the same failure type as a
+        // decoder fault. A room must get a new signed URL before any reopen.
+        if isLive, iptv == nil, let room = sourceChannel,
+           LiveCatalog.isRoom(room.url) || PlaybackQualityRegistry.canRefreshLive(room.url) {
+            guard !selectingDiscTitle, preparation == nil || engine.mediaID == generation.uuidString else { return }
+            if recoverLiveRoom(after: failure) { return }
+            engine.pause()
+            error = failure?.localizedDescription ?? "直播连接已结束，请重试。"
+            loading = false; buffering = false
+            return
+        }
         if let failure = failure as? KSPlaybackFailure, deferVideoRecovery(failure) { return }
         if failure == nil, !isLive, SleepTimer.shared.endsWithItem {
             saveHistory(completed: true)
@@ -832,6 +964,7 @@ import TVCore
         let savedPosition = position
         cancelDiscSelection()
         recovery?.cancel(); recovery = nil
+        liveRoomRecovery = LiveRoomRecovery()
         preparation?.cancel(); discardUpcoming(); saveHistory()
         generation = UUID(); let active = generation
         preparation = Task { [weak self] in
@@ -860,6 +993,11 @@ import TVCore
                 if let previous = self.currentPrepared { Self.release(channel, previous) }
                 self.pendingResume = self.isLive ? nil : savedPosition; self.restoringPosition = false; self.keepPausedAfterRestore = self.paused
                 self.currentPrepared = prepared; self.quality = roomResult?.current ?? requested; self.playing = next
+                if self.isLive, PlaybackQualityRegistry.canRefreshLive(next.url) {
+                    self.sourceChannel = next
+                    self.qualities = PlaybackQualityRegistry.qualities(for: next.url)
+                    self.quality = PlaybackQualityRegistry.selected(for: next.url) ?? requested
+                }
                 if let roomResult { self.qualities = roomResult.qualities }
                 self.externalSubtitles.begin(next, playing: prepared.url)
                 self.open(prepared, channel: next)
@@ -910,10 +1048,13 @@ import TVCore
                 guard !Task.isCancelled, self.cachePreparationID == identity, self.generation == active,
                       self.playing?.id == channel.id, self.preparation == nil, self.recovery == nil,
                       self.engine.inputRevision == input, !self.engine.pictureInPictureActive, !PictureInPicture.shared.busy,
-                      !self.engine.seeking, !self.restoringPosition else { Self.release(channel, prepared); return }
+                      !self.engine.seeking, !self.restoringPosition else {
+                    Self.release(channel, prepared, preservingSource: self.playing?.id == channel.id)
+                    return
+                }
                 guard prepared.owner != nil else {
                     self.needsVideoCacheActivation = false
-                    Self.release(channel, prepared)
+                    Self.release(channel, prepared, preservingSource: true)
                     return
                 }
                 let selections = self.engine.selections
@@ -929,7 +1070,7 @@ import TVCore
                 self.open(prepared, channel: channel, selections: selections)
                 if self.keepPausedAfterRestore { self.engine.pause() }
                 self.startSampler(generation: self.generation)
-                Self.release(channel, original)
+                Self.release(channel, original, preservingSource: true)
             } catch {
                 guard !Task.isCancelled, self.cachePreparationID == identity, self.generation == active else { return }
                 self.needsVideoCacheActivation = false
@@ -960,8 +1101,8 @@ import TVCore
                 let wasPaused = self.paused
                 self.engine.shutdown()
                 previous.disc?.close()
-                let prepared = Prepared(url: replacement.playbackURL, headers: [:], backingURL: backing,
-                                        backingHeaders: previous.backingHeaders, disc: replacement)
+                var prepared = previous
+                prepared.disc = replacement
                 self.pendingResume = nil; self.restoringPosition = false; self.keepPausedAfterRestore = wasPaused
                 self.currentPrepared = prepared; self.loading = true; self.showsPicture = false; self.error = nil
                 var descriptor = channel.playback ?? PlaybackDescriptor(format: "iso")
@@ -979,7 +1120,11 @@ import TVCore
     private func cancelDiscSelection() {
         discSelectionID = UUID(); discSelection?.cancel(); discSelection = nil; selectingDiscTitle = false
     }
-    func stop() {
+    func stop() { stop(preservingPictureInPicture: false) }
+    private func stop(preservingPictureInPicture: Bool) {
+        // Retire metadata presentation before engine resets invalidate its views.
+        presentedChannel = nil
+        liveMaintenance?.cancel(); liveMaintenance = nil
         backgroundHold?.cancel(); backgroundHold = nil; deferredVideoRecovery = nil
         sleepFade.cancel(); sleepFadeRevision = nil; sleepFadeTransport = nil; sleepPendingTransport = nil
         iptvWatch?.cancel(); iptvWatch = nil
@@ -991,25 +1136,30 @@ import TVCore
         saveHistory()
         generation = UUID()
         recovery?.cancel(); recovery = nil; recoveryAttempts = 0; decoderRecoveryAttempts = 0; lastRecovery = nil
+        liveRoomRecovery = LiveRoomRecovery()
         enhancementTicker?.cancel(); enhancementTicker = nil; selectingDiscTitle = false
         preparation?.cancel(); preparation = nil; sampler?.cancel(); sampler = nil
+        skipTicker?.cancel(); skipTicker = nil
         transferTicker?.cancel(); transferTicker = nil
         discardUpcoming()
-        if let playing, let currentPrepared { Self.release(playing, currentPrepared) }
+        if let playing, let currentPrepared { Self.release(playing, currentPrepared, retainForResume: !isLive) }
         currentPrepared = nil; automatic = nil
         aiSubtitles.stop()
         remoteSkip.stop(); mediaEnhancements.stop(); externalSubtitles.stop(); subtitles.resetKS()
-        engine.shutdown(); player.pause(); player.removeAllItems()
+        if preservingPictureInPicture { engine.prepareForInputReplacement() }
+        else { engine.shutdown() }
+        player.pause(); player.removeAllItems()
         catalogDanmaku.clear(); sourceDanmaku = []; chatGeneration = UUID(); chat?.stop(); chat = nil
         sourceDanmakuGeneration = UUID()
         sourceDanmakuLoading?.cancel(); sourceDanmakuLoading = nil; sourceDanmakuLoaded = false
         if playing != nil { ErrorReports.shared.stoppedPlaying() }
-        playing = nil; sourceChannel = nil; presentedChannel = nil; activeChannelID = nil; historyContext = nil; pendingResume = nil
+        playing = nil; sourceChannel = nil; activeChannelID = nil; historyContext = nil; pendingResume = nil; directResumeTarget = nil
         requestedResumePosition = nil; restoredPosition = nil; restoringPosition = false; keepPausedAfterRestore = false
         skipScope = nil; skipPass = EpisodeSkipPass(); skipSettings = EpisodeSkipSettings()
         editingSkip = false; resumeAfterEditing = false; seekingSegment = false
         transfer = Transfer(); videoCacheUsage = nil; videoCacheStatus = nil
-        cachedTimeRanges = []
+        cacheDisplayOwner = nil
+        invalidateCacheDisplay()
         steps = []; switchNotice = nil; orientationPolicy = PlaybackOrientationPolicy()
         qualities = []; quality = nil; showsPicture = false; buffering = false; loading = true
         onPlaybackEnded = nil; onUnplayableFile = nil; upcomingEpisode = nil; onAdvance = nil; playsOn = { false }
@@ -1038,7 +1188,7 @@ import TVCore
               preparation == nil || engine.mediaID == generation.uuidString,
               playing != nil || sourceChannel != nil else { return false }
         deferredVideoRecovery = (generation, engine.inputRevision, failure,
-                                 position ?? pendingResume ?? self.position, timeline ?? engine.timelineRevision)
+                                 position ?? pendingResume ?? directResumeTarget ?? self.position, timeline ?? engine.timelineRevision)
         engine.suspendForBackground()
         error = nil; loading = false; buffering = false
         Diagnostics.shared.record(.info, "player.recovery", "event=deferred-background \(engine.failureDiagnostic)")
@@ -1060,7 +1210,7 @@ import TVCore
                 return
             }
         }
-        // The cache, HLS proxy and disc reader intentionally use loopback URLs.
+        // The cache and HLS proxy can use loopback URLs; the disc reader owns its original input.
         // Returning from PiP changes the surface; it does not invalidate any of those readers.
         engine.resumeAfterForeground()
         guard !paused else { return }
@@ -1068,6 +1218,152 @@ import TVCore
             if iptv != nil { iptvFailed(networkOffline: IPTVNetworkPath.shared.offline) }
             else { _ = recoverPlayback() }
         }
+    }
+    /// Signed HLS maintenance changes the proxy's next playlist request only.
+    /// A healthy native input, picture, PiP and transport intent stay in place.
+    private func maintainLiveAddress(generation active: UUID) async {
+        guard generation == active, !Task.isCancelled, isLive, iptv == nil,
+              recovery == nil, preparation == nil,
+              let prepared = currentPrepared, let owner = prepared.owner,
+              let previous = prepared.backingURL, let room = sourceChannel,
+              LiveCatalog.isRoom(room.url) || PlaybackQualityRegistry.canRefreshLive(room.url) else { return }
+        let input = engine.inputRevision, selected = quality
+        let parameters: [String: JSONValue] = ["id": .string(owner), "url": .string(prepared.url.absoluteString),
+                                               "expectedURL": .string(previous.absoluteString)]
+        do {
+            let status = try await MobileMediaServices.call("playback.live.status", parameters)
+            guard status.object?["renewable"] == .bool(true), generation == active,
+                  engine.inputRevision == input, !Task.isCancelled, quality == selected else { return }
+            let fresh: Channel
+            if let address = IPTVRoomAddress(room.url) {
+                let request = Channel(name: room.name, group: room.group, url: address.withQuality(selected).url, logo: room.logo)
+                fresh = try await LiveCatalog.resolve(request).channel
+            } else if LiveCatalog.isRoom(room.url) {
+                var address = URLComponents(url: room.url, resolvingAgainstBaseURL: false)
+                var items = (address?.queryItems ?? []).filter { $0.name != "q" }
+                if let selected { items.append(URLQueryItem(name: "q", value: String(selected))) }
+                address?.queryItems = items
+                let request = Channel(name: room.name, group: room.group, url: address?.url ?? room.url, logo: room.logo)
+                fresh = try await LiveCatalog.resolve(request).channel
+            } else if let resolved = try await PlaybackQualityRegistry.resolve(for: room.url, quality: selected) {
+                fresh = Channel(name: room.name, group: resolved.group, url: resolved.url, logo: room.logo,
+                    headers: resolved.headers, skipScope: room.skipScope, historyContext: room.historyContext,
+                    subtitles: resolved.subtitles, playback: resolved.playback)
+            }
+            else { return }
+            guard generation == active, engine.inputRevision == input, !Task.isCancelled,
+                  quality == selected, sourceChannel?.url == room.url, currentPrepared?.owner == owner,
+                  recovery == nil, preparation == nil else { return }
+            var update = parameters
+            update["upstreamURL"] = .string(fresh.url.absoluteString)
+            update["headers"] = .object(fresh.headers.mapValues(JSONValue.string))
+            let result = try await MobileMediaServices.call("playback.live.renew", update)
+            guard result.object?["renewed"] == .bool(true), generation == active,
+                  engine.inputRevision == input, !Task.isCancelled, quality == selected,
+                  sourceChannel?.url == room.url, currentPrepared?.owner == owner else { return }
+            currentPrepared?.backingURL = fresh.url
+            currentPrepared?.backingHeaders = fresh.headers
+            playing = fresh
+            if !LiveCatalog.isRoom(room.url) { sourceChannel = fresh }
+            Diagnostics.shared.record(.info, "player.live", "event=signature-renewed input=retained")
+        } catch {
+            // A failed maintenance request is not evidence of interrupted
+            // playback. The output watchdog still owns actual stream recovery.
+            guard generation == active, engine.inputRevision == input, !Task.isCancelled else { return }
+            Diagnostics.shared.record(.warning, "player.live", "event=signature-renewal-unavailable input=retained")
+        }
+    }
+    @discardableResult private func recoverLiveRoom(after failure: Error?) -> Bool {
+        guard isLive, iptv == nil, !manualEpisodeSelection, !selectingDiscTitle, recovery == nil,
+              let room = sourceChannel, LiveCatalog.isRoom(room.url) || PlaybackQualityRegistry.canRefreshLive(room.url),
+              preparation == nil || engine.mediaID == generation.uuidString else { return false }
+        let input = engine.inputRevision
+        guard let firstDelay = liveRoomRecovery.delay(input: input, stableOutput: engine.liveOutputWasStable) else { return false }
+        let request: Channel
+        if let address = IPTVRoomAddress(room.url) {
+            request = Channel(name: room.name, group: room.group, url: address.withQuality(quality).url, logo: room.logo)
+        } else if LiveCatalog.isRoom(room.url), let quality, var address = URLComponents(url: room.url, resolvingAgainstBaseURL: false) {
+            var items = (address.queryItems ?? []).filter { $0.name != "q" }
+            items.append(URLQueryItem(name: "q", value: String(quality)))
+            address.queryItems = items
+            request = Channel(name: room.name, group: room.group, url: address.url ?? room.url, logo: room.logo)
+        } else { request = room }
+        cancelDiscSelection()
+        preparation?.cancel(); preparation = nil; discardUpcoming()
+        deferredVideoRecovery = nil
+        generation = UUID(); let active = generation
+        restoringPosition = false; seekingSegment = false; pendingResume = nil
+        preparationStarted = Date()
+        error = nil; loading = true; buffering = false
+        steps = ["直播连接中断，正在刷新播放地址"]
+        Diagnostics.shared.record(.warning, "player.live", "event=refresh-begin code=\(failure.map(PlaybackFailureDiagnostics.codes) ?? "eof")")
+        recovery = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.generation == active { self.recovery = nil } }
+            var delay = firstDelay
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: delay)
+                    // Background inline playback owns no visible output. PiP
+                    // remains a visible player and may refresh its connection.
+                    while UIApplication.shared.applicationState != .active && !self.engine.pictureInPictureActive {
+                        try await Task.sleep(for: .milliseconds(250))
+                        guard self.generation == active else { return }
+                    }
+                    guard self.generation == active, !Task.isCancelled else { return }
+                    let resolved: (channel: Channel, qualities: [StreamQuality], current: Int?)
+                    if LiveCatalog.isRoom(request.url) {
+                        resolved = try await LiveCatalog.resolve(request)
+                    } else if let fresh = try await PlaybackQualityRegistry.resolve(for: request.url, quality: self.quality) {
+                        let channel = Channel(name: room.name, group: fresh.group, url: fresh.url, logo: room.logo,
+                            headers: fresh.headers, skipScope: room.skipScope, historyContext: room.historyContext,
+                            subtitles: fresh.subtitles, playback: fresh.playback)
+                        resolved = (channel, PlaybackQualityRegistry.qualities(for: fresh.url), PlaybackQualityRegistry.selected(for: fresh.url))
+                    } else { throw KSPlaybackFailure(message: "直播来源信息已失效，请重新打开房间。") }
+                    guard self.generation == active, !Task.isCancelled else { return }
+                    let prepared = try await self.prepare(resolved.channel)
+                    guard self.generation == active, !Task.isCancelled else {
+                        Self.release(resolved.channel, prepared)
+                        return
+                    }
+                    // The app can leave the foreground during network work.
+                    // Release that unopened result and wait before resolving again.
+                    guard UIApplication.shared.applicationState == .active || self.engine.pictureInPictureActive else {
+                        Self.release(resolved.channel, prepared)
+                        delay = .milliseconds(250)
+                        continue
+                    }
+                    self.settleSleepBeforeReopen()
+                    let wasPaused = self.paused
+                    let selections = self.engine.selections
+                    self.externalSubtitles.prepareForReopen()
+                    let previous = self.currentPrepared, previousChannel = self.playing ?? room
+                    self.currentPrepared = prepared; self.playing = resolved.channel; self.automatic = prepared.url
+                    if !LiveCatalog.isRoom(room.url) { self.sourceChannel = resolved.channel }
+                    self.qualities = resolved.qualities; self.quality = resolved.current ?? self.quality
+                    self.keepPausedAfterRestore = wasPaused
+                    self.recovery = nil
+                    self.open(prepared, channel: resolved.channel, selections: selections, preservingPictureInPicture: true)
+                    if let previous { Self.release(previousChannel, previous) }
+                    guard self.generation == active, !Task.isCancelled else { return }
+                    self.mediaEnhancements.begin(channel: resolved.channel, sessionID: active.uuidString.lowercased(), engine: self.engine)
+                    self.startSampler(generation: active)
+                    Diagnostics.shared.record(.info, "player.live", "event=refreshed paused=\(wasPaused)")
+                    return
+                } catch {
+                    guard self.generation == active, !Task.isCancelled else { return }
+                    if let next = self.liveRoomRecovery.delay(input: input, stableOutput: false) {
+                        delay = next
+                        continue
+                    }
+                    self.engine.pause()
+                    self.error = error.localizedDescription; self.loading = false; self.buffering = false
+                    Diagnostics.shared.record(.error, "player.live", "event=refresh-exhausted code=\(PlaybackFailureDiagnostics.codes(error))")
+                    return
+                }
+            }
+        }
+        return true
     }
     @discardableResult private func recoverPlayback(reusePrepared: Bool = false, decoderFailure: KSPlaybackFailure? = nil) -> Bool {
         guard !manualEpisodeSelection, recovery == nil, recoveryAttempts < 2, !selectingDiscTitle,
@@ -1087,13 +1383,13 @@ import TVCore
         recoveryAttempts += 1; lastRecovery = Date()
         deferredVideoRecovery = nil
         Diagnostics.shared.record(.info, "player.recovery", "event=begin reuseInput=\(reusePrepared) attempt=\(recoveryAttempts) \(engine.failureDiagnostic)")
-        let savedPosition = pendingResume ?? position, savedTimeline = engine.timelineRevision
+        let savedPosition = pendingResume ?? directResumeTarget ?? position, savedTimeline = engine.timelineRevision
         if !isLive, iptv == nil, let presentedChannel {
             episodeRecoveryIntent = EpisodeRecoveryIntent(channel: presentedChannel, position: savedPosition, timeline: savedTimeline,
                 reusePrepared: reusePrepared, failure: decoderFailure, previousRecovery: previousRecovery)
         }
         generation = UUID(); let active = generation
-        restoringPosition = false; seekingSegment = false; pendingResume = nil
+        restoringPosition = false; seekingSegment = false; pendingResume = nil; directResumeTarget = nil
         preparationStarted = Date()
         error = nil; loading = true; buffering = false
         steps = [reusePrepared ? "正在恢复视频解码" : "正在重新解析播放地址"]
@@ -1165,10 +1461,24 @@ import TVCore
         var backingURL: URL?
         var backingHeaders: [String: String] = [:]
         var disc: DiscPlaybackResource?
+        var isHLS = false
         var audioURL: URL?
         var audioHeaders: [String: String] = [:]
         var cacheIOURL: URL?
         var audioCacheIOURL: URL?
+    }
+    nonisolated private static func refreshHuyaFLV(_ previous: URL) async throws -> (url: URL, headers: [String: String]) {
+        guard let fresh = try await PlaybackQualityRegistry.resolve(for: previous, quality: PlaybackQualityRegistry.selected(for: previous)),
+              isHuyaFLV(fresh.url), fresh.playback?.isLive == true else {
+            throw TVError.unsupported("虎牙直播地址已失效，请重新打开房间。")
+        }
+        try Task.checkCancellation()
+        return (fresh.url, fresh.headers)
+    }
+    nonisolated private static func isHuyaFLV(_ address: URL) -> Bool {
+        let host = address.host()?.lowercased() ?? ""
+        return (host == "flv.huya.com" || host.hasSuffix(".flv.huya.com"))
+            && address.pathExtension.lowercased() == "flv"
     }
     private func prepare(_ channel: Channel) async throws -> Prepared {
         var address = channel.url
@@ -1192,31 +1502,51 @@ import TVCore
         if let upstream = LiveRepair.upstream(address) {
             headers.merge(LiveRepair.headers(for: address)) { _, value in value }; address = upstream
         }
-        if DiscPlayback.canHandle(url: address, format: channel.playback?.format) {
-            let playlist = channel.playback?.discPlaylist.flatMap { $0 >= 0 && $0 <= Int(UInt32.max) ? UInt32($0) : nil }
-            let disc = try await DiscPlayback.prepare(url: address, headers: headers, playlist: playlist)
-            do { try Task.checkCancellation() }
-            catch { disc.close(); throw error }
-            return Prepared(url: disc.playbackURL, headers: [:], backingURL: address, backingHeaders: headers, disc: disc)
+        if isLive, Self.isHuyaFLV(address), PlaybackQualityRegistry.canRefreshLive(address) {
+            let local = try await LiveFLVRemux.open(address, headers: headers, refresh: Self.refreshHuyaFLV)
+            do { try Task.checkCancellation() } catch { Remux.stop(local); throw error }
+            return Prepared(url: local, headers: [:], backingURL: address, backingHeaders: headers)
         }
         var descriptor = channel.playback
         if let audio = descriptor?.audioURL, audio.scheme == "http", ["127.0.0.1", "localhost"].contains(audio.host ?? ""),
            let relocated = await EmbeddedNodeHost.shared.relocate(audio) { descriptor?.audioURL = relocated }
+        let playlist = descriptor?.discPlaylist.flatMap(UInt32.init(exactly:))
+        let isHLS: Bool
+        switch try await DiscPlayback.resolveInput(url: address, headers: headers, format: descriptor?.format, formatDeclared: descriptor?.formatDeclared, playlist: playlist) {
+        case .media(let playlist):
+            isHLS = playlist
+            if playlist {
+                if descriptor == nil { descriptor = PlaybackDescriptor(format: "m3u8") }
+                else { descriptor?.format = "m3u8" }
+            }
+        case .title(let disc):
+            do { try Task.checkCancellation() }
+            catch { disc.close(); throw error }
+            return Prepared(url: address, headers: headers, backingURL: address, backingHeaders: headers, disc: disc,
+                            audioURL: descriptor?.audioURL, audioHeaders: descriptor?.audioHeaders ?? [:])
+        }
         let next = Channel(name: channel.name, group: channel.group, url: address, logo: channel.logo, headers: headers,
                            skipScope: channel.skipScope, historyContext: channel.historyContext, resumePosition: channel.resumePosition,
                            subtitles: channel.subtitles, playback: descriptor)
+        let resumeIdentity = next.historyContext.map { [$0.historyIdentity, $0.episodeFlag, $0.episodeID] } ?? []
         let prepared = try await MobileMediaServices.preparePlayable(next,
-            cacheEnabled: UserDefaults.standard.object(forKey: "local.videoCache.enabled") as? Bool ?? true,
+            cacheEnabled: UserDefaults.standard.bool(forKey: "local.videoCache.enabled"),
             sizeGB: max(1, min(4, UserDefaults.standard.integer(forKey: "local.videoCache.sizeGB"))),
-            adClean: UserDefaults.standard.object(forKey: "local.hlsAdClean") as? Bool ?? true, isLive: isLive,
-            scopeIPTVHeaders: iptv != nil || sourceChannel.flatMap { IPTVRoomAddress($0.url) } != nil)
+            adClean: UserDefaults.standard.bool(forKey: "local.hlsAdClean"), isLive: isLive,
+            scopeIPTVHeaders: iptv != nil || sourceChannel.flatMap { IPTVRoomAddress($0.url) } != nil, resumeIdentity: resumeIdentity)
         return Prepared(url: prepared.url, headers: prepared.headers, owner: prepared.ownerID, backingURL: address,
-                        audioURL: prepared.audioURL, audioHeaders: prepared.audioHeaders,
+                        isHLS: isHLS, audioURL: prepared.audioURL, audioHeaders: prepared.audioHeaders,
                         cacheIOURL: prepared.cacheIOURL, audioCacheIOURL: prepared.audioCacheIOURL)
     }
-    private static func release(_ channel: Channel, _ prepared: Prepared) {
-        if let owner = prepared.owner { Task { _ = try? await MobileMediaServices.call("playback.release", ["id": .string(owner)]) } }
+    private static func release(_ channel: Channel, _ prepared: Prepared, retainForResume: Bool = false, preservingSource: Bool = false) {
+        if Remux.isRemuxed(prepared.url) { Remux.stop(prepared.url) }
+        if let owner = prepared.owner {
+            Task { _ = try? await MobileMediaServices.call("playback.release", ["id": .string(owner), "retainForResume": .bool(retainForResume)]) }
+        }
         prepared.disc?.close()
+        // A cache handoff borrows the playing source, including a Hongguo
+        // decrypting proxy or a cloud playlist's authentication headers.
+        guard !preservingSource else { return }
         HongguoStreams.stop(channel.url)
         CloudStreams.stop(prepared.backingURL ?? prepared.url)
     }
@@ -1336,10 +1666,11 @@ import TVCore
         advancing = true; upcoming = nil
         let advance = onAdvance, end = onPlaybackEnded, resolve = upcomingEpisode, shouldPlay = playsOn
         saveHistory()
-        stop(); begin(channel); sourceChannel = channel; presentedChannel = channel
+        let preservesPiP = engine.pictureInPictureActive
+        stop(preservingPictureInPicture: preservesPiP); begin(channel); sourceChannel = channel; presentedChannel = channel
         onAdvance = advance; onPlaybackEnded = end; upcomingEpisode = resolve; playsOn = shouldPlay
         playing = channel; currentPrepared = prepared; automatic = prepared.url; activeChannelID = channel.id
-        open(prepared, channel: channel)
+        open(prepared, channel: channel, preservingPictureInPicture: preservesPiP)
         externalSubtitles.begin(channel, playing: prepared.url)
         mediaEnhancements.begin(channel: channel, sessionID: generation.uuidString.lowercased(), engine: engine)
         startSampler(generation: generation)

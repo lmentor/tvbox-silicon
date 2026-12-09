@@ -17,7 +17,7 @@ export class ForwardMediaReader {
     });
   }
 
-  wake() { for (const wake of this.waiters) wake(); this.waiters.clear(); }
+  wake() { if (!this.waiters.size) return; for (const wake of this.waiters) wake(); this.waiters.clear(); }
   async wait() {
     this.signal.throwIfAborted();
     await new Promise((resolve, reject) => {
@@ -62,17 +62,24 @@ export class ForwardMediaReader {
   async produce() {
     const iterator = this.upstream.response.body?.[Symbol.asyncIterator]();
     let position = this.meta.start, node;
+    let waitingForNetwork = false;
+    const idle = setTimeout(() => {
+      if (waitingForNetwork) this.upstream.controller.abort();
+    }, this.cache.idleTimeoutMs);
+    idle.unref();
     try {
       if (!iterator) return;
       while (position <= this.meta.end) {
         if (!node) node = await this.allocate(position);
-        const timer = setTimeout(() => this.upstream.controller.abort(), this.cache.idleTimeoutMs);
-        timer.unref?.();
-        let next;
-        try { next = await iterator.next(); } finally { clearTimeout(timer); }
+        // A full forward window may pause longer than the network deadline.
+        // refresh() also reactivates the timer if it fired during that pause.
+        waitingForNetwork = true;
+        idle.refresh();
+        const next = await iterator.next();
+        waitingForNetwork = false;
         this.signal.throwIfAborted();
         if (next.done) break;
-        const bytes = Buffer.from(next.value);
+        const bytes = next.value;
         this.owner.networkBytes += bytes.length;
         if (position + bytes.length > this.meta.end + 1) throw new Error('invalid media length');
         let offset = 0;
@@ -80,13 +87,14 @@ export class ForwardMediaReader {
           this.signal.throwIfAborted();
           if (!node) node = await this.allocate(position);
           const length = Math.min(node.capacity - node.length, bytes.length - offset);
-          bytes.copy(node.data, node.length, offset, offset + length);
+          node.data.set(length === bytes.length ? bytes : bytes.subarray(offset, offset + length), node.length);
           node.length += length; offset += length; position += length; this.wake();
           if (node.length === node.capacity) { await this.seal(node); node = null; }
         }
       }
       if (position !== this.meta.end + 1) throw new Error('truncated media response');
     } finally {
+      clearTimeout(idle);
       // Header/tail probes are frequently interrupted mid-block. Retain their
       // already received bytes for a subsequent seek, just like ordinary reads.
       try {

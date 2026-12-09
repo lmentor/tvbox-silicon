@@ -45,7 +45,7 @@
       "sha256": "5a8dcb7da222df8a81b6e334000f859248196335e2d28e1db9f3c552827d7cdf"
     }
   ],
-  "source_origin": "Pinned upstream inputs; retrieve with Scripts/fetch-vendor-dependencies.py",
+  "source_origin": "Existing local MacCat codec-audit-20261025 archives; no network fetch",
   "davs2_license": "GPL-2.0-or-later",
   "uavs3d_license": "BSD-3-Clause"
 }

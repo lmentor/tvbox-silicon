@@ -75,12 +75,19 @@ public final class CrashReports: NSObject, @unchecked Sendable {
         for crash in payload["crashDiagnostics"] as? [[String: Any]] ?? [] {
             let meta = crash["diagnosticMetaData"] as? [String: Any] ?? [:]
             let frames = Self.frames(crash["callStackTree"])
+            let stacks = (crash["callStackTree"] as? [String: Any])?["callStacks"] as? [[String: Any]] ?? []
+            let attributed = stacks.contains { $0["threadAttributed"] as? Bool == true }
             let reason = meta["exceptionReason"] as? [String: Any]
             let kind = (reason?["exceptionName"] as? String) ?? Self.exception((meta["exceptionType"] as? NSNumber)?.intValue)
-            var lines = ["crash \(kind) \(Self.signal((meta["signal"] as? NSNumber)?.intValue)) in \(Self.place(frames, executable: executable))"]
+            // Some iOS payloads contain every thread with attribution false.
+            // The first thread can be idle UI code while a renderer crashes.
+            // Keep its sample, but never present it as the fault location.
+            let location = attributed ? "in \(Self.place(frames, executable: executable))" : "(thread attribution unavailable)"
+            var lines = ["crash \(kind) \(Self.signal((meta["signal"] as? NSNumber)?.intValue)) \(location)"]
             if let message = reason?["composedMessage"] as? String { lines.append("reason: " + message) }
             if let termination = meta["terminationReason"] as? String { lines.append("termination: " + termination) }
             lines.append(Self.origin(meta))
+            if !attributed, !frames.isEmpty { lines.append("unattributed sample (not a confirmed faulting thread):") }
             lines.append(contentsOf: frames.prefix(16))
             found.append(("crash", lines.joined(separator: "\n")))
         }

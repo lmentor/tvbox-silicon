@@ -14,7 +14,7 @@ export function SoonPill({ small = false }: { small?: boolean }) {
   );
 }
 
-/** The current Mac release on download.getmegaportal.com: Apple silicon, and Intel. */
+/** The current Mac release on download.getmegaportal.com (R2 bucket megaportal-downloads): Apple silicon, and Intel. */
 export const MAC_DOWNLOAD = "https://download.getmegaportal.com/yingxia/1.8.13/Yingxia-1.8.13-macos-arm64.dmg";
 export const MAC_INTEL_DOWNLOAD = "https://download.getmegaportal.com/yingxia/1.8.13/Yingxia-1.8.13-macos-x86_64.dmg";
 
@@ -25,7 +25,7 @@ export const DOWNLOADS = {
   tv: "https://download.getmegaportal.com/yingxia/1.8.13/Yingxia-1.8.13-tvos.ipa",
 } as const;
 
-/** Public TestFlight invites, the recommended install for iPhone, iPad and Apple TV.
+/** Public TestFlight invites (external testing), the recommended install for iPhone, iPad and Apple TV.
  * Their QR codes are public/testflight/{ios,tv}.svg; rerun scripts/testflight-qr.py when a link changes. */
 export const TESTFLIGHT = {
   ios: "https://testflight.apple.com/join/dU6UNbzp",
@@ -58,8 +58,8 @@ export const REPO = "https://github.com/jo32/tvbox-silicon";
 /** The Telegram group where users talk with the developer and each other. */
 export const TELEGRAM = "https://t.me/+knKAmySfMycyMzg5";
 
-/** The installation walkthrough on the public website. */
-export const INSTALL_GUIDE = "https://yingxia.getmegaportal.com/#install";
+/** The full install guide (with troubleshooting) in the public repository. */
+export const INSTALL_GUIDE = `${REPO}/blob/main/Docs/INSTALL.md`;
 
 /** The agent skill the "copy prompt" points AI agents at (raw, so agents read plain Markdown). */
 export const INSTALL_SKILL = `${REPO.replace("https://github.com/", "https://raw.githubusercontent.com/")}/main/.agents/skills/install-yingxia/SKILL.md`;

@@ -2,8 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createRequire, Module } from 'node:module';
-import { adaptProxyStartupBundle } from './proxy-startup.mjs';
-import { adaptBiliOfficialBundle } from './bili-official-quality.mjs';
+import { adaptBiliStartup } from './bili-startup.mjs';
+import { adapt115ShareDiagnostics } from './115-share-compat.mjs';
+import { adapt115ED2K } from './115-ed2k-compat.mjs';
+import { adapt115Playback } from './115-playback-compat.mjs';
+import { adaptBaiduShareMedia } from './baidu-share-media-compat.mjs';
+import { adaptBaiduRangeDiagnostics } from './baidu-range-compat.mjs';
 
 // This subscribed version drops independent share codes in three parsers. Keep
 // its files/checksums intact and use its own listing/playback APIs after parsing
@@ -21,8 +25,7 @@ const replacements = [
    `async getShareID(t){this.passwd=(${queryCode})(t);const u=new URL(t);u.search="";let s=u.toString();if(u.pathname==="/m/i")s=t.split("&")[0];for(let r of this.regexs){let n=r.exec(s);if(n&&n[1]){this.linkID=n[1].split(/[?&#]/)[0];break}}}`],
 ];
 
-export function adaptPanPasswordBundle(source) {
-  const hash = createHash('sha256').update(source).digest('hex');
+export function adaptPanPasswordBundle(source, hash = createHash('sha256').update(source).digest('hex')) {
   if (hash !== supportedPanBundleHash || replacements.some(([before]) => source.split(before).length !== 2))
     return { source, applied: false };
   for (const [before, after] of replacements) source = source.replace(before, after);
@@ -34,15 +37,19 @@ export function loadPanPasswordBundle(bundle) {
   const filename = require.resolve(bundle);
   if (require.cache[filename]) return require.cache[filename].exports;
   const original = fs.readFileSync(filename, 'utf8');
-  const passwords = adaptPanPasswordBundle(original);
-  const startup = adaptProxyStartupBundle(original);
-  const existing = passwords.applied ? passwords : startup;
-  const adapted = adaptBiliOfficialBundle(original, existing.source);
-  if (!existing.applied && !adapted.applied) return require(filename);
+  const hash = createHash('sha256').update(original).digest('hex');
+  const passwords = adaptPanPasswordBundle(original, hash);
+  const source = adaptBiliStartup(passwords.source, hash);
+  const shareDiagnostics = adapt115ShareDiagnostics(original, source);
+  const baiduMedia = adaptBaiduShareMedia(original, shareDiagnostics.source);
+  const baiduRange = adaptBaiduRangeDiagnostics(original, baiduMedia.source);
+  const ed2k = adapt115ED2K(original, baiduRange.source, hash);
+  const playback115 = adapt115Playback(original, ed2k.source, hash);
+  if (!passwords.applied && source === passwords.source && !shareDiagnostics.applied && !baiduMedia.applied && !baiduRange.applied && !ed2k.applied && !playback115.applied) return require(filename);
   const loaded = new Module(filename);
   loaded.filename = filename;
   loaded.paths = Module._nodeModulePaths(path.dirname(filename));
   require.cache[filename] = loaded;
-  try { loaded._compile(adapted.source, filename); loaded.loaded = true; return loaded.exports; }
+  try { loaded._compile(playback115.source, filename); loaded.loaded = true; return loaded.exports; }
   catch (error) { delete require.cache[filename]; throw error; }
 }

@@ -203,7 +203,7 @@ public struct IPTVPreview: Sendable {
         try change(id) { $0.guideOverride = guide; $0.timeZoneID = zone }
     }
 
-    private static func guideURL(_ value: String) throws -> String? {
+    nonisolated private static func guideURL(_ value: String) throws -> String? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         // XMLTV and per-channel EPG templates are resolved by the guide reader.
         if trimmed.isEmpty { return nil }
@@ -579,6 +579,131 @@ final class IPTVRedirectPolicy: NSObject, URLSessionTaskDelegate, Sendable {
 }
 
 extension IPTVLibrary {
+    /// Private migration preserves user inputs, including authorization. Remote
+    /// subscriptions travel as links; their downloaded channel/provider catalogs
+    /// are rebuilt only when the restored library is used.
+    public func migrationSnapshot(linksOnly: Bool) throws -> Data {
+        if let loadError { throw TVError.unsupported(loadError) }
+        let entries = try records.map { original in
+            guard var input = inputs[original.id] else { throw Self.invalidBackup }
+            var record = original
+            if linksOnly, record.address != nil {
+                record.stations = []
+                record.platforms = []
+                record.epgURLs = []
+                record.resourceBase = nil
+                record.lastUpdated = nil
+                record.lastError = nil
+                input.localData = nil
+            }
+            return IPTVSourceSnapshot(record: record, input: input)
+        }
+        return try JSONEncoder().encode(entries)
+    }
+
+    /// All records are checked before the library's existing atomic manifest
+    /// publisher changes disk or memory. Merge leaves existing IDs untouched.
+    public func restoreMigration(_ data: Data, replace: Bool) throws {
+        let entries = try Self.migrationEntries(data)
+        let retained = replace ? [] : records
+        let ids = Set(retained.map(\.id))
+        let additions = entries.filter { !ids.contains($0.record.id) }
+        try publish(retained + additions.map(\.record), changed: additions)
+        invalidateAll()
+    }
+
+    nonisolated public static func validateMigration(_ data: Data) throws {
+        _ = try migrationEntries(data)
+    }
+
+    /// Explicit use hook: restore/load and computed catalog properties never
+    /// start network requests. A failed source retains its link for a later try.
+    public func refreshMissingAfterBackup(sourceID: String? = nil) async throws {
+        let candidates = records.filter {
+            (sourceID == nil || $0.id == sourceID) && $0.enabled && $0.address != nil && $0.stations.isEmpty && $0.platforms.isEmpty
+        }.map(\.id)
+        var firstError: (any Error)?
+        for id in candidates {
+            try Task.checkCancellation()
+            do {
+                // Another screen can already own the fetch. Wait for its outer
+                // refresh to publish, not just for the parsing child to finish.
+                while let pending = jobs[id] {
+                    let generation = generations[id]
+                    do { _ = try await pending.value } catch { /* refresh publishes its own error */ }
+                    while generations[id] == generation && refreshingIDs.contains(id) {
+                        try Task.checkCancellation()
+                        await Task.yield()
+                    }
+                    try Task.checkCancellation()
+                    if let record = records.first(where: { $0.id == id }), record.enabled,
+                       record.stations.isEmpty, record.platforms.isEmpty, let error = record.lastError {
+                        throw TVError.unsupported(error)
+                    }
+                }
+                guard let record = records.first(where: { $0.id == id }), record.enabled,
+                      record.address != nil, record.stations.isEmpty, record.platforms.isEmpty else { continue }
+                try await refresh(id)
+            }
+            catch is CancellationError { throw CancellationError() }
+            catch { if firstError == nil { firstError = error } }
+        }
+        if let firstError { throw firstError }
+    }
+
+    nonisolated private static func migrationEntries(_ data: Data) throws -> [IPTVSourceSnapshot] {
+        let entries = try JSONDecoder().decode([IPTVSourceSnapshot].self, from: data)
+        try checkIdentities(entries.map(\.record))
+        for entry in entries {
+            let record = entry.record
+            guard entry.input.asSingle == record.asSingle else { throw invalidBackup }
+            try validateHeaders(entry.input.headers)
+            _ = try guideURL(record.guideOverride ?? "")
+            if let address = record.address {
+                _ = try migrationAddress(address)
+                guard entry.input.localData == nil else { throw invalidBackup }
+            } else if let bytes = entry.input.localData {
+                guard !bytes.isEmpty, bytes.count <= maximumDocumentBytes,
+                      let filename = record.filename, !filename.isEmpty, filename != ".", filename != "..",
+                      !filename.contains("\\"), !filename.contains("\0"),
+                      URL(fileURLWithPath: filename).lastPathComponent == filename else { throw invalidBackup }
+                let document = try IPTVDocument.parse(bytes, baseURL: nil, title: record.name,
+                                                       sourceID: record.id, headers: entry.input.headers)
+                guard !document.stations.isEmpty || !document.platforms.isEmpty || !document.children.isEmpty else { throw invalidBackup }
+            } else {
+                // Older public JSON imports have a usable parsed catalog but no
+                // original bytes. Preserve it, including a later enabled toggle.
+                guard !record.stations.isEmpty, record.platforms.isEmpty else { throw invalidBackup }
+            }
+            if let base = record.resourceBase { _ = try migrationAddress(base.absoluteString) }
+            for guide in record.epgURLs { _ = try guideURL(guide) }
+            for station in record.stations {
+                if let headers = station.guideHeaders { try validateHeaders(headers) }
+                if let guide = station.guideURL { _ = try guideURL(guide) }
+                if let origin = station.guideOrigin { _ = try migrationAddress(origin.absoluteString) }
+                for line in station.lines {
+                    _ = try migrationAddress(line.url.absoluteString)
+                    try validateHeaders(line.headers)
+                }
+            }
+        }
+        return entries
+    }
+
+    nonisolated private static func migrationAddress(_ value: String) throws -> URL {
+        guard !value.contains(where: { $0.isNewline || $0 == "\0" }) else { throw invalidBackup }
+        return try MediaAddress.resolve(value)
+    }
+
+    nonisolated private static func validateHeaders(_ headers: [String: String]) throws {
+        var names: Set<String> = []
+        for (name, value) in headers {
+            guard !name.isEmpty, name.utf8.allSatisfy({ (33...126).contains($0) && $0 != 58 }),
+                  names.insert(name.lowercased()).inserted,
+                  !value.contains(where: { $0.isNewline || $0 == "\0" }) else { throw invalidBackup }
+        }
+    }
+
     /// Portable records contain the recoverable channel catalog. The raw imported document,
     /// request headers and provider scripts belong only to the protected local source.
     public func portableRecords() throws -> [IPTVRecord] {

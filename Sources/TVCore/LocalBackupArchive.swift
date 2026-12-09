@@ -2,17 +2,39 @@ import Foundation
 import CryptoKit
 
 public enum LocalBackupCategory: String, CaseIterable, Codable, Identifiable, Sendable {
-    case history, favorites, settings, sources, liveSubscriptions
+    case history, favorites, settings, sources, python, html, manga, reading, liveSubscriptions, telegram
+    case following
+    case tmdb, onlineSubtitles, aiSubtitles, videoCache, danmaku, mediaBadges, adCleaning, music, globalSearch, episodeSkip, localMedia, accounts, offlineModels
     public var id: String { rawValue }
     public var title: String {
         switch self {
         case .history: "观看记录"
         case .favorites: "收藏"
+        case .following: "追剧、已看进度与提醒设置"
         case .settings: "应用设置"
-        case .sources: "订阅与 Python 来源文件"
+        case .sources: "订阅"
+        case .python: "Python 来源"
+        case .html: "HTML 首页"
+        case .manga: "漫画来源、书架与阅读记录"
+        case .reading: "阅读书源、书架与阅读记录"
         case .liveSubscriptions: "直播订阅"
+        case .telegram: "TG视频频道与登录信息"
+        case .tmdb: "TMDB 与匹配记录"
+        case .onlineSubtitles: "在线字幕与本地字幕文件"
+        case .aiSubtitles: "AI 字幕设置"
+        case .videoCache: "视频缓存设置"
+        case .danmaku: "弹幕配置、来源与文件"
+        case .mediaBadges: "媒体徽章"
+        case .adCleaning: "去广告"
+        case .music: "音源、音乐收藏与下载"
+        case .globalSearch: "全局搜索与搜索历史"
+        case .episodeSkip: "片头片尾"
+        case .localMedia: "本地视频与推送记录"
+        case .accounts: "账号与来源登录配置"
+        case .offlineModels: "AI 离线语音包"
         }
     }
+    public static var defaultSelection: Set<Self> { Set(allCases.filter { $0 != .offlineModels }) }
 }
 
 public struct LocalBackupSource: Codable, Equatable, Sendable {
@@ -30,12 +52,16 @@ public struct LocalBackupPayload: Codable, Equatable, Sendable {
     public var sources: [LocalBackupSource] = []
     /// Missing in older backups. An empty list explicitly represents an empty live library.
     public var liveSubscriptions: [Data]?
+    /// ZIP v2 keeps source metadata separately from streamed local source files.
+    public var sourceRecords: [Data]?
+    /// ZIP v2 carries the original local live document and service configuration.
+    public var liveSnapshot: Data?
     /// Private undo journal only. Portable exports leave this empty.
     public var documents: [String: Data] = [:]
     public init() {}
 
     public var restoreCategories: [LocalBackupCategory] {
-        LocalBackupCategory.allCases.filter { $0 != .liveSubscriptions || liveSubscriptions != nil }
+        [.history, .favorites, .settings, .sources] + (liveSubscriptions == nil ? [] : [.liveSubscriptions])
     }
 }
 
@@ -82,7 +108,7 @@ public struct LocalBackupArchive: Codable, Sendable {
     }
     public static func isAllowedSetting(_ key: String) -> Bool {
         let names: Set<String> = [LocalTrailerPreferences.autoplayKey, "local.appearance", "local.home.defaultDestination", "local.home.continueWatching",
-            LocalDockPreferences.history, LocalDockPreferences.live, LocalDockPreferences.music,
+            LocalDockPreferences.history, LocalDockPreferences.following, LocalDockPreferences.live, LocalDockPreferences.music,
             "local.library.historyLayout", "local.library.favoritesLayout", "local.videoCache.enabled", "local.videoCache.sizeGB",
             "local.playback.prefetchNext", "local.hlsAdClean", "autoPlayNextEpisode", "subtitleStyle",
             "danmakuEnabled", "danmakuAutoMatch", "danmakuBuiltinEnabled", "danmakuFontSize", "danmakuOpacity", "danmakuArea",

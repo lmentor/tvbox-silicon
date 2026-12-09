@@ -43,8 +43,9 @@ actor DiscoverTrailerResolver {
         retryUsed = false
         generation += 1
         let requestGeneration = generation
+        report("resolving", trailer)
         guard let stream = await DiscoverTrailerResolver.shared.resolve(trailer), !Task.isCancelled,
-              generation == requestGeneration else { return }
+              generation == requestGeneration else { report("unavailable", trailer); return }
         install(stream, trailer: trailer, generation: requestGeneration)
     }
     private func install(_ stream: DiscoverTrailerResolver.Stream, trailer: TMDBMatch.Trailer, generation requestGeneration: Int) {
@@ -79,6 +80,7 @@ actor DiscoverTrailerResolver {
                 guard let self, self.generation == requestGeneration, self.attempt == requestAttempt else { return }
                 if time.seconds > 0.05, self.player.currentItem?.status == .readyToPlay {
                     self.ready = true
+                    self.report("playing:\(String(format: "%.1f", time.seconds))", trailer)
                 }
             }
         }
@@ -87,6 +89,7 @@ actor DiscoverTrailerResolver {
     private func failed(_ trailer: TMDBMatch.Trailer, stream: DiscoverTrailerResolver.Stream, generation requestGeneration: Int, attempt requestAttempt: UUID) {
         guard generation == requestGeneration, attempt == requestAttempt, !retrying else { return }
         ready = false
+        report("failed", trailer)
         guard !retryUsed else {
             retry = Task { await DiscoverTrailerResolver.shared.invalidate(trailer, failedURL: stream.url) }
             return
@@ -98,6 +101,7 @@ actor DiscoverTrailerResolver {
             guard let self, self.generation == requestGeneration, !Task.isCancelled else { return }
             self.clearPlayer(); self.retrying = false
             if let replacement { self.install(replacement, trailer: trailer, generation: requestGeneration) }
+            else { self.report("unavailable", trailer) }
         }
     }
     func stop() {
@@ -114,6 +118,8 @@ actor DiscoverTrailerResolver {
         if let failureObserver { NotificationCenter.default.removeObserver(failureObserver); self.failureObserver = nil }
         looper?.disableLooping(); looper = nil
         player.removeAllItems()
+    }
+    private func report(_ value: String, _ trailer: TMDBMatch.Trailer) {
     }
 }
 

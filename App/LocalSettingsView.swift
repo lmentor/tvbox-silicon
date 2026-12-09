@@ -16,7 +16,9 @@ struct LocalSettingsView: View {
                 LocalSettingsCard(symbol: "list.bullet.rectangle", title: "订阅") { LocalSourceSettingsView(kind: .subscription) }
                 LocalSettingsCard(symbol: "chevron.left.forwardslash.chevron.right", title: "python") { LocalSourceSettingsView(kind: .python) }
                 LocalSettingsCard(symbol: "books.vertical.fill", title: "漫画") { LocalMangaSettingsView() }
+                LocalSettingsCard(symbol: "text.book.closed.fill", title: "阅读") { LocalReadingSettingsView() }
                 LocalSettingsCard(symbol: AppSection.live.icon, title: "直播") { IPTVSettingsView() }
+                LocalSettingsCard(symbol: "paperplane.fill", title: "TG视频") { TelegramSettingsView() }
                 LocalSettingsCard(symbol: "heart.fill", title: "收藏") { FavoritesView() }
                 LocalSettingsCard(symbol: "film.stack", title: "TMDB") { TMDBServiceSettingsView() }
                 LocalSettingsCard(symbol: "captions.bubble", title: "在线字幕") { LocalOnlineSubtitleSettingsView() }
@@ -28,6 +30,7 @@ struct LocalSettingsView: View {
                 LocalSettingsCard(symbol: "archivebox", title: "备份迁移") { LocalBackupSettingsView() }
             }
             .frame(maxWidth: Layout.settingsWidth).padding(16).frame(maxWidth: .infinity)
+            .localSettingsTouchResponse()
         }
         .localGlassSettingsCanvas().navigationTitle("设置")
         .navigationBarTitleDisplayMode(.inline)
@@ -56,7 +59,7 @@ private struct LocalSettingsCard<Destination: View>: View {
             .padding(12).frame(maxWidth: .infinity, minHeight: 78, alignment: .leading)
             .localGlassSurface(cornerRadius: 22)
             .contentShape(RoundedRectangle(cornerRadius: 22))
-        }.buttonStyle(.plain).accessibilityIdentifier("settings." + title)
+        }.buttonStyle(LiftButtonStyle()).accessibilityIdentifier("settings." + title)
     }
 }
 
@@ -65,8 +68,10 @@ struct LocalHomeSettingsView: View {
     @AppStorage(LocalHomeDestination.key) private var destination = LocalHomeDestination.home
     @AppStorage("local.home.continueWatching") private var recent = true
     @AppStorage(LocalDockPreferences.history) private var showsHistory = true
+    @AppStorage(LocalDockPreferences.following) private var showsFollowing = true
     @AppStorage(LocalDockPreferences.live) private var showsLive = true
     @AppStorage(LocalDockPreferences.music) private var showsMusic = true
+    @AppStorage(LocalDockPreferences.reading) private var showsReading = true
     var body: some View {
         SettingsPage(title: "首页", symbol: "house.fill") {
             LocalAppearanceSettingsSection()
@@ -80,8 +85,10 @@ struct LocalHomeSettingsView: View {
             }
             SettingsGroup(title: "底栏显示") {
                 Toggle("观看", isOn: $showsHistory).accessibilityIdentifier("settings.home.dock.history")
+                Toggle("追剧", isOn: $showsFollowing).accessibilityIdentifier("settings.home.dock.following")
                 Toggle("直播", isOn: $showsLive).accessibilityIdentifier("settings.home.dock.live")
                 Toggle("音乐", isOn: $showsMusic).accessibilityIdentifier("settings.home.dock.music")
+                Toggle("阅读", isOn: $showsReading).accessibilityIdentifier("settings.home.dock.reading")
             }
             LocalHomeActionSettings()
             LocalHTMLHomeSettingsSection()

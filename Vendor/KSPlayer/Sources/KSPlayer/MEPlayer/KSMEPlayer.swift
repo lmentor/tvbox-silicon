@@ -85,6 +85,16 @@ public class KSMEPlayer: NSObject {
     public var seekCommand: ((Double) -> Void)?
     /// The app may supply a composited subtitle layer while retaining this playback delegate.
     public weak var applicationPictureInPictureController: AVPictureInPictureController?
+    /// While an application resolves the next input, its transport intent may
+    /// differ from this native player's temporarily stopped output state.
+    public var pictureInPicturePausedOverride: Bool? {
+        didSet {
+            guard pictureInPicturePausedOverride != oldValue else { return }
+            if #available(iOS 15.0, tvOS 15.0, macOS 12.0, *) {
+                applicationPictureInPictureController?.invalidatePlaybackState()
+            }
+        }
+    }
     public private(set) var isReadyToPlay = false
     public var allowsExternalPlayback: Bool = false
     public var usesExternalPlaybackWhileExternalScreenIsActive: Bool = false
@@ -204,17 +214,19 @@ private extension KSMEPlayer {
     #if !os(macOS)
     @objc private func audioRouteChange(notification: Notification) {
         KSLog("[audio] audioRouteChange")
-        guard let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt else {
+        guard notification.userInfo?[AVAudioSessionRouteChangeReasonKey] is UInt else {
             return
         }
-//        let routeChangeReason = AVAudioSession.RouteChangeReason(rawValue: reason)
-//        guard [AVAudioSession.RouteChangeReason.newDeviceAvailable, .oldDeviceUnavailable, .routeConfigurationChange].contains(routeChangeReason) else {
-//            return
-//        }
-        for track in tracks(mediaType: .audio) {
-            (track as? FFmpegAssetTrack)?.audioDescriptor?.updateAudioFormat()
+        // AVAudioSession delivers this notification on a secondary thread.
+        // Format changes and flush/resume must share the transport owner so a
+        // route's earlier running snapshot cannot undo a later pause or close.
+        runOnMainThread { [weak self] in
+            guard let self else { return }
+            for track in self.tracks(mediaType: .audio) {
+                (track as? FFmpegAssetTrack)?.audioDescriptor?.updateAudioFormat()
+            }
+            self.audioOutput.flush()
         }
-        audioOutput.flush()
     }
     #endif
 }
@@ -281,6 +293,12 @@ extension KSMEPlayer: MEPlayerDelegate {
     }
 
     func sourceDidChange(loadingState: LoadingState) {
+        // This backend clocks consumed samples; a synchronizer can report
+        // a synthetic start or periodic timestamp before consuming any audio.
+        if audioOutput is AudioEnginePlayer, playbackState == .playing, loadState == .loading,
+           outputsPaused, !loadingState.isPlayable {
+            playerItem.discardSupersededVideoForAudio()
+        }
         // A paused output has no display-link ticks. Retry until the seek's
         // decoded video queue supplies one replacement picture, without audio.
         // The aggregate frame count is the minimum across audio/video queues;
@@ -292,10 +310,8 @@ extension KSMEPlayer: MEPlayerDelegate {
                 if self.videoOutput?.readNextFrame() == true { self.pendingSeekPicture = nil }
             }
         }
-        if loadingState.isEndOfFile {
-            playableTime = duration
-        } else {
-            playableTime = currentPlaybackTime + loadingState.loadedTime
+        if playbackState != .seeking {
+            playableTime = loadingState.isEndOfFile ? duration : currentPlaybackTime + loadingState.loadedTime
         }
         if loadState == .playable {
             if !loadingState.isEndOfFile, loadingState.frameCount == 0, loadingState.packetCount == 0, options.preferredForwardBufferDuration != 0 {
@@ -425,10 +441,6 @@ extension KSMEPlayer: MediaPlayerProtocol {
     public var displayedVideoTime: TimeInterval { sourceDelegate == nil ? 0 : playerItem.displayedVideoTime }
     public func relativeVideoTime(for timestamp: CMTime) -> TimeInterval { playerItem.relativeVideoTime(for: timestamp) }
     public var hasReachedEndOfInput: Bool { playerItem.hasReachedEndOfInput }
-    #if DEBUG
-    public var renderDiagnostic: String { playerItem.renderDiagnostic }
-    public var subtitleDiagnostic: String { playerItem.subtitleDiagnostic }
-    #endif
 
     public var duration: TimeInterval { sourceDelegate == nil ? 0 : playerItem.duration }
 
@@ -436,6 +448,8 @@ extension KSMEPlayer: MediaPlayerProtocol {
     public var cacheTimeline: [PlaybackCacheTimeline] { sourceDelegate == nil ? [] : playerItem.cacheTimeline }
 
     public var seekable: Bool { sourceDelegate != nil && playerItem.seekable }
+
+    public var companionBytesRead: Int64 { sourceDelegate == nil ? 0 : playerItem.companionBytesRead }
 
     public var dynamicInfo: DynamicInfo? {
         guard sourceDelegate != nil else { return nil }
@@ -460,8 +474,12 @@ extension KSMEPlayer: MediaPlayerProtocol {
         } else {
             seekTime = time
         }
+        playableTime = seekTime
         playerItem.seek(time: seekTime) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.seekPictureRevision == pictureRevision else {
+                completion(false)
+                return
+            }
             if result {
                 self.audioOutput.flush()
                 runOnMainThread { [weak self] in
@@ -643,20 +661,30 @@ extension KSMEPlayer: AVPictureInPictureSampleBufferPlaybackDelegate {
         else { playing ? play() : pause() }
     }
 
-    public func pictureInPictureControllerTimeRangeForPlayback(_: AVPictureInPictureController) -> CMTimeRange {
-        // Handle live streams.
-        if duration == 0 {
-            return CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+    public func pictureInPictureControllerTimeRangeForPlayback(_ controller: AVPictureInPictureController) -> CMTimeRange {
+        let linear = options.isLiveStreaming || !duration.isFinite || duration <= 0
+        controller.requiresLinearPlayback = linear
+        if linear {
+            // An infinite range selects AVKit's live Stop control. Our live
+            // transport supports pause/resume, so describe a finite moving
+            // presentation window and prohibit seeking into that window.
+            let layerTime = controller.contentSource?.sampleBufferDisplayLayer?.controlTimebase.map {
+                CMTimebaseGetTime($0).seconds
+            }
+            let current = layerTime.flatMap { $0.isFinite ? $0 : nil } ?? currentPlaybackTime
+            let anchor = current.isFinite ? current : 0
+            return CMTimeRange(start: anchor - 86_400, end: anchor + 86_400)
         }
         return CMTimeRange(start: 0, end: duration)
     }
 
     public func pictureInPictureControllerIsPlaybackPaused(_: AVPictureInPictureController) -> Bool {
-        !isPlaying
+        pictureInPicturePausedOverride ?? !isPlaying
     }
 
     public func pictureInPictureController(_: AVPictureInPictureController, didTransitionToRenderSize _: CMVideoDimensions) {}
     public func pictureInPictureController(_: AVPictureInPictureController, skipByInterval skipInterval: CMTime) async {
+        guard !options.isLiveStreaming, duration.isFinite, duration > 0 else { return }
         let target = currentPlaybackTime + skipInterval.seconds
         if let seekCommand { seekCommand(target) }
         else { seek(time: target) { _ in } }

@@ -5,7 +5,7 @@
 // month's contributors (/v1/contributors), read here once an hour so the app never meets GitHub's limit
 // for requests without a token (60 an hour per IP address, shared by everyone behind it).
 // Pictures and videos added to feedback, and the app's diagnostic log, are uploaded first
-// (/v1/feedback/uploads) to the R2 bucket served at FILES_URL.
+// (/v1/feedback/uploads) to the R2 bucket behind download.getmegaportal.com.
 
 interface Env {
   DB: D1Database;
@@ -19,6 +19,8 @@ interface Env {
   FEEDBACK_REPO: string;
   // Secret: a fine-grained token with Issues read and write on FEEDBACK_REPO only.
   GITHUB_TOKEN?: string;
+  // Local tests only (.dev.vars): a stand-in for https://api.github.com.
+  GITHUB_API?: string;
 }
 
 const MAX_BODY = 64 * 1024;
@@ -33,7 +35,7 @@ const whole = (value: unknown, max: number) =>
 // One bug, many messages: ids, offsets, sizes and durations differ between occurrences. Status and
 // error codes stay, so an HTTP 403 and a 500, or a timeout (-1001) and no network (-1009), stay apart.
 // The same rules as `groupKey` in Sources/TVCore/ErrorReports.swift: keep them in step.
-function normalize(message: string) {
+export function normalize(message: string) {
   return message
     .split("\n")[0]
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "<id>")
@@ -113,7 +115,7 @@ const LABELS: Record<string, string[]> = { bug: ["feedback", "bug"], idea: ["fee
 const SYSTEMS: Record<string, string> = { macos: "macOS", ios: "iOS", tvos: "tvOS" };
 
 // What went up with a message (/v1/feedback/uploads), as the issue shows it.
-interface Attached {
+export interface Attached {
   kind: string;
   size: number;
   url: string;
@@ -124,7 +126,7 @@ const megabytes = (size: number) => `${(size / MB).toFixed(1)} MB`;
 // The issue is public. Its first line is the title, @names stay text instead of notifying strangers
 // (a zero-width space after the @), and the details come from the app, never from the install ID.
 // Pictures show in it and videos are linked; a log is only mentioned: its address stays private.
-function issue(body: any, attached: Attached[] = []) {
+export function issue(body: any, attached: Attached[] = []) {
   const message = text(body?.message, FEEDBACK_MAX).replace(/\r\n?/g, "\n").trim().replace(/@(?=[A-Za-z0-9_-])/g, "@​");
   const line = (message.split("\n").find((row) => row.trim()) ?? "").trim();
   const title = line.length > 80 ? line.slice(0, 79).trimEnd() + "…" : line;
@@ -152,7 +154,7 @@ function issue(body: any, attached: Attached[] = []) {
 
 // The repository's REST API, as the token. `path` follows /repos/<owner>/<name>.
 const github = (env: Env, path: string, init: RequestInit = {}) =>
-  fetch(`https://api.github.com/repos/${env.FEEDBACK_REPO}${path}`, {
+  fetch(`${env.GITHUB_API ?? "https://api.github.com"}/repos/${env.FEEDBACK_REPO}${path}`, {
     ...init,
     headers: {
       accept: "application/vnd.github+json",
@@ -298,7 +300,7 @@ const DEVELOPER = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
 // What the person who sent it sees of an issue's comments: the developer's, without HTML comments
 // (the coding agent's marker) and without requests to the agent ("@claude fix it").
-function replies(comments: any[]) {
+export function replies(comments: any[]) {
   return comments
     .filter((comment) => DEVELOPER.has(comment?.author_association) && typeof comment?.body === "string")
     .map((comment) => ({ date: text(comment.created_at, 32), text: comment.body.replace(/<!--[\s\S]*?-->/g, "").trim().slice(0, REPLY_MAX) }))
@@ -306,7 +308,7 @@ function replies(comments: any[]) {
 }
 
 // open, closed (done) or declined (closed as not planned), as `Feedback.Status` in Sources/TVCore/Feedback.swift reads it.
-function state(issue: any) {
+export function state(issue: any) {
   return issue?.state !== "closed" ? "open" : issue.state_reason === "not_planned" ? "declined" : "closed";
 }
 
@@ -350,7 +352,7 @@ const CONTRIBUTORS_CACHE = 3600;
 
 // Counted as GitHub's contributor graph counts them: merge commits, bots and commits whose email isn't tied
 // to a GitHub account are left out. Ties go alphabetically.
-function contributors(commits: any[]) {
+export function contributors(commits: any[]) {
   const people = new Map<string, { login: string; avatar?: string; profile?: string; commits: number }>();
   for (const commit of commits) {
     const author = commit?.author;

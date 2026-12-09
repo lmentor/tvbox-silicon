@@ -136,6 +136,7 @@ public enum LXSourceKey {
 }
 
 struct LXSourceDeclaration: Sendable {
+    var updateURL: URL? = nil
     var sources: [String: [String]]
     var actions: [String: [String]]
 }
@@ -152,6 +153,13 @@ public struct LXSource: Codable, Identifiable, Hashable, Sendable {
     public var origin: URL?
     public var enabled: Bool
     public var added: Date
+    public var pinned: Bool?
+    public var updateURL: URL?
+    public var subscription: MusicSourceSubscription?
+    /// Set only after the listener explicitly changes source priority.
+    public var priority: Int?
+    public var isPinned: Bool { pinned == true }
+    public var canUpdate: Bool { origin != nil || updateURL != nil || subscription != nil }
 
     public init(id: String = UUID().uuidString, info: LXSourceInfo, sources: [String: [String]], origin: URL?, enabled: Bool = true, added: Date = Date(), actions: [String: [String]]? = nil) {
         self.id = id; self.info = info; self.sources = sources; self.origin = origin; self.enabled = enabled; self.added = added
@@ -185,6 +193,7 @@ public final class LXSourceLibrary: @unchecked Sendable {
     private let folder: URL
     private let defaults: UserDefaults
     private let lock = NSLock()
+    private let operations = MusicSourceOperationGate()
     private var cached: [LXSource]?
 
     public init(folder: URL, defaults: UserDefaults) { self.folder = folder; self.defaults = defaults }
@@ -192,7 +201,16 @@ public final class LXSourceLibrary: @unchecked Sendable {
     public var sources: [LXSource] {
         lock.withLock {
             if let cached { return cached }
-            let loaded = defaults.data(forKey: Self.defaultsKey).flatMap { try? JSONDecoder().decode([LXSource].self, from: $0) } ?? []
+            var loaded = defaults.data(forKey: Self.defaultsKey).flatMap { try? JSONDecoder().decode([LXSource].self, from: $0) } ?? []
+            var migrated = false
+            for index in loaded.indices where loaded[index].updateURL == nil {
+                if let text = try? String(contentsOf: file(loaded[index].id), encoding: .utf8),
+                   let url = MusicSourceUpdates.embeddedURL(in: text, relativeTo: loaded[index].origin) {
+                    loaded[index].updateURL = url; migrated = true
+                }
+            }
+            _ = migrated // Migration persists with the next explicit source edit.
+            if loaded.contains(where: { $0.priority != nil }) { for index in loaded.indices { loaded[index].priority = index } }
             cached = loaded
             return loaded
         }
@@ -202,24 +220,142 @@ public final class LXSourceLibrary: @unchecked Sendable {
 
     /// Starts `script`, keeps it when it declares at least one catalog the app searches, and returns it.
     @discardableResult
-    public func add(script: String, origin: URL?, runtime: LXSourceRuntime = .shared) async throws -> LXSource {
+    public func add(script: String, origin: URL?, subscription: MusicSourceSubscription? = nil, runtime: LXSourceRuntime = .shared, expectedRevision: UUID? = nil) async throws -> LXSource {
+        let revision = try operations.begin(expected: expectedRevision)
+        defer { operations.end() }
+
         guard !script.isEmpty, script.utf8.count <= Self.scriptLimit else { throw TVError.unsupported(L10n.text("This file is not an LX Music source.")) }
         let info = LXSourceInfo(script: script)
-        var source = LXSource(info: info, sources: [:], origin: origin)
-        let declared = try await runtime.start(source, script: script)
+        var source = LXSource(info: info, sources: [:], origin: origin.map(MusicSourceUpdates.canonicalURL))
+        source.updateURL = MusicSourceUpdates.embeddedURL(in: script, relativeTo: origin)
+        source.subscription = subscription
+        let declared: LXSourceDeclaration
+        do { declared = try await runtime.start(source, script: script) }
+        catch { await runtime.discardValidation(source.id); throw error }
         source.sources = declared.sources.filter { LXSourceKey.platform($0.key) != nil }
         source.actions = declared.actions.filter { LXSourceKey.platform($0.key) != nil }
+        source.updateURL = declared.updateURL ?? source.updateURL
         guard !source.sources.isEmpty else {
             await runtime.close(source.id)
             throw TVError.unsupported(L10n.text("This source has no supported music catalog."))
         }
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try Data(script.utf8).write(to: file(source.id), options: .atomic)
-        } catch { await runtime.close(source.id); throw error }
-        update { $0.append(source) }
+            try operations.commit(revision) {
+                try lock.withLock {
+                    var list = cached ?? defaults.data(forKey: Self.defaultsKey).flatMap { try? JSONDecoder().decode([LXSource].self, from: $0) } ?? []
+                    list.append(source)
+                    if list.contains(where: { $0.priority != nil }) {
+                        for index in list.indices { list[index].priority = index }
+                        source = list[list.count - 1]
+                    }
+                    let metadata = try JSONEncoder().encode(list)
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try Data(script.utf8).write(to: file(source.id), options: .atomic)
+                    defaults.set(metadata, forKey: Self.defaultsKey); cached = list
+                }
+            }
+        } catch { await runtime.discardValidation(source.id); throw error }
         Diagnostics.shared.record(.info, "music", "lx source added: \(source.sources.keys.sorted().joined(separator: ","))")
         return source
+    }
+
+    public func importRevision() throws -> UUID { try operations.snapshot() }
+
+    public func prepareForBackupRestore() async {
+        await operations.prepare()
+        await LXSourceRuntime.shared.prepareForBackupRestore()
+    }
+
+    public func reloadAfterBackup() async {
+        // Also retire a caller still awaiting HTTP if reload is invoked without prepare.
+        await operations.prepare()
+        await LXSourceRuntime.shared.prepareForBackupRestore()
+        lock.withLock { cached = nil }
+        await LXSourceRuntime.shared.resumeAfterBackup()
+        operations.resume()
+    }
+
+    public func move(_ id: String, onto target: String) {
+        update { list in
+            MusicSourceOrder.move(&list, id: id, onto: target, pinned: { $0.isPinned })
+            for index in list.indices { list[index].priority = index }
+        }
+    }
+
+    public func setPinned(_ id: String, _ pinned: Bool) {
+        update { list in
+            guard let index = list.firstIndex(where: { $0.id == id }) else { return }
+            var item = list.remove(at: index); item.pinned = pinned
+            list.insert(item, at: pinned ? 0 : list.prefix(while: { $0.isPinned }).count)
+            for index in list.indices { list[index].priority = index }
+        }
+    }
+
+    /// Validate under a temporary runtime ID; a failed update never closes or overwrites the installed source.
+    @discardableResult
+    public func replace(_ id: String, script: String, origin: URL?, subscription: MusicSourceSubscription? = nil, preservingUpdateURL: URL? = nil,
+                        runtime: LXSourceRuntime = .shared, expectedRevision: UUID? = nil) async throws -> LXSource {
+        let revision = try operations.begin(expected: expectedRevision)
+        defer { operations.end() }
+
+        guard !script.isEmpty, script.utf8.count <= Self.scriptLimit else { throw TVError.unsupported("音源文件为空或过大。") }
+        var candidate = LXSource(info: LXSourceInfo(script: script), sources: [:], origin: origin.map(MusicSourceUpdates.canonicalURL))
+        do {
+            let declared = try await runtime.start(candidate, script: script)
+            candidate.sources = declared.sources.filter { LXSourceKey.platform($0.key) != nil }
+            candidate.actions = declared.actions.filter { LXSourceKey.platform($0.key) != nil }
+            candidate.updateURL = declared.updateURL
+            guard !candidate.sources.isEmpty else { throw TVError.unsupported("此脚本没有可用的音乐平台。") }
+        } catch { await runtime.discardValidation(candidate.id); throw error }
+        await runtime.discardValidation(candidate.id)
+        try Task.checkCancellation()
+        candidate.updateURL = candidate.updateURL ?? MusicSourceUpdates.embeddedURL(in: script, relativeTo: origin) ?? preservingUpdateURL
+        candidate.subscription = subscription
+        let installed: LXSource = try operations.commit(revision) { try lock.withLock {
+            var list = cached ?? defaults.data(forKey: Self.defaultsKey).flatMap { try? JSONDecoder().decode([LXSource].self, from: $0) } ?? []
+            guard let index = list.firstIndex(where: { $0.id == id }) else { throw TVError.unsupported("该音源已移除。") }
+            let previous = list[index]
+            candidate.id = previous.id; candidate.added = previous.added; candidate.enabled = previous.enabled
+            candidate.pinned = previous.pinned; candidate.priority = previous.priority
+            list[index] = candidate
+            let metadata = try JSONEncoder().encode(list)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(script.utf8).write(to: file(id), options: .atomic)
+            defaults.set(metadata, forKey: Self.defaultsKey); cached = list
+            return candidate
+        } }
+        await runtime.close(id)
+        return installed
+    }
+
+    @discardableResult
+    public func refresh(_ id: String, transport: MusicTransport = URLSessionMusicTransport(),
+                        runtime: LXSourceRuntime = .shared, expectedRevision: UUID? = nil) async throws -> LXSource {
+        let revision = try operations.begin(expected: expectedRevision)
+        defer { operations.end() }
+
+        guard let item = sources.first(where: { $0.id == id }) else { throw TVError.unsupported("该音源已移除。") }
+        var lastError: Error = TVError.unsupported("此音源没有在线更新地址，请选择本地脚本替换。")
+        if let subscription = item.subscription {
+            do {
+                let text = try await Self.download(subscription.url, transport: transport)
+                guard let entries = try MusicSourceUpdates.entries(in: text, relativeTo: subscription.url) else { throw TVError.unsupported("在线音源清单格式无效。") }
+                try operations.check(revision)
+                let entry = try MusicSourceUpdates.entry(in: entries, subscription: subscription, origin: item.origin)
+                let script = try await Self.download(entry.url, transport: transport)
+                return try await replace(id, script: script, origin: entry.url,
+                    subscription: MusicSourceSubscription(url: subscription.url, entryID: entry.id, name: entry.name), runtime: runtime, expectedRevision: revision)
+            } catch { try operations.check(revision); lastError = error }
+        }
+        var visited = Set<URL>()
+        for url in [item.updateURL, item.origin].compactMap({ $0 }) where visited.insert(url).inserted {
+            do {
+                let script = try await Self.download(url, transport: transport)
+                // Keep the original import address as a fallback even when the embedded updater moves.
+                return try await replace(id, script: script, origin: item.origin, subscription: item.subscription, preservingUpdateURL: item.updateURL, runtime: runtime, expectedRevision: revision)
+            } catch { try operations.check(revision); lastError = error }
+        }
+        throw lastError
     }
 
     public func setEnabled(_ id: String, _ enabled: Bool) {
@@ -235,42 +371,53 @@ public final class LXSourceLibrary: @unchecked Sendable {
             guard let index = list.firstIndex(where: { $0.id == sourceID }) else { return }
             list[index].sources = declaration.sources
             list[index].actions = declaration.actions
+            if let url = declaration.updateURL { list[index].updateURL = url }
+        }
+    }
+
+    func recordUpdateURL(_ url: URL, sourceID: String) {
+        update { list in
+            guard let index = list.firstIndex(where: { $0.id == sourceID }), list[index].updateURL != url else { return }
+            list[index].updateURL = url
         }
     }
 
     public func remove(_ id: String) {
-        update { $0.removeAll { $0.id == id } }
-        try? FileManager.default.removeItem(at: file(id))
+        operations.current {
+            updateRecords { $0.removeAll { $0.id == id } }
+            try? FileManager.default.removeItem(at: file(id))
+        }
         Task { await LXSourceRuntime.shared.close(id) }
     }
 
-    /// The script, fetched again from its origin when the system cleared the copy.
-    func script(for source: LXSource) async throws -> String {
+    /// Portable backups keep remote origins. Fetch and validate a missing script before saving it.
+    func script(for source: LXSource, transport: MusicTransport = URLSessionMusicTransport()) async throws -> String {
+        let revision = try operations.begin()
+        defer { operations.end() }
+
         if let data = try? Data(contentsOf: file(source.id)) { return String(decoding: data, as: UTF8.self) }
-        guard let origin = source.origin else { throw MusicProviderError.noResource }
-        let script = try await Self.download(origin)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try? Data(script.utf8).write(to: file(source.id), options: .atomic)
-        return script
+        guard source.canUpdate else { throw MusicProviderError.noResource }
+        _ = try await refresh(source.id, transport: transport, runtime: LXSourceRuntime(), expectedRevision: revision)
+        try operations.check(revision)
+        return try String(contentsOf: file(source.id), encoding: .utf8)
     }
 
     /// A source's text from an HTTP or HTTPS address.
     public static func download(_ url: URL, transport: MusicTransport = URLSessionMusicTransport()) async throws -> String {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { throw TVError.invalidURL }
-        let response = try await MusicHTTP.withTimeout(30) { try await transport.send(MusicHTTP.request(url, timeout: 30), limit: scriptLimit + 1) }
-        guard (200..<300).contains(response.status) else { throw TVError.http(response.status) }
-        guard response.body.count <= scriptLimit, let text = String(data: response.body, encoding: .utf8), !text.isEmpty else {
-            throw TVError.unsupported(L10n.text("This file is not an LX Music source."))
-        }
-        return text
+        try await MusicSourceUpdates.download(url, limit: scriptLimit, transport: transport)
     }
 
     private func file(_ id: String) -> URL { folder.appending(path: id + ".js") }
 
     private func update(_ change: (inout [LXSource]) -> Void) {
+        operations.current { updateRecords(change) }
+    }
+
+    private func updateRecords(_ change: (inout [LXSource]) -> Void) {
         lock.withLock {
             var list = cached ?? defaults.data(forKey: Self.defaultsKey).flatMap { try? JSONDecoder().decode([LXSource].self, from: $0) } ?? []
             change(&list)
+            if list.contains(where: { $0.priority != nil }) { for index in list.indices { list[index].priority = index } }
             cached = list
             if let data = try? JSONEncoder().encode(list) { defaults.set(data, forKey: Self.defaultsKey) }
         }
@@ -280,6 +427,8 @@ public final class LXSourceLibrary: @unchecked Sendable {
 /// The sources' QuickJS runtimes, started on first use and kept for the next song.
 public actor LXSourceRuntime {
     public static let shared = LXSourceRuntime()
+    private let operations = MusicSourceOperationGate()
+    private var closing: [UUID: Task<Void, Never>] = [:]
     private var sessions: [String: ScriptSession] = [:]
     private var declarations: [String: LXSourceDeclaration] = [:]
     private var starting: [String: Task<LXSourceDeclaration, Error>] = [:]
@@ -295,10 +444,16 @@ public actor LXSourceRuntime {
 
     /// Runs `script` and answers what its `inited` event declared: LX catalog key → qualities.
     func start(_ source: LXSource, script: String, seconds: Double = 20) async throws -> LXSourceDeclaration {
+        let revision = try operations.begin()
+        defer { operations.end() }
+        try operations.check(revision)
+
         close(source.id)
         let generation = UUID()
         generations[source.id] = generation
-        return try await boot(source, script: script, generation: generation, seconds: seconds)
+        let result = try await boot(source, script: script, generation: generation, seconds: seconds)
+        try operations.check(revision)
+        return result
     }
 
     private func boot(_ source: LXSource, script: String, generation: UUID, seconds: Double) async throws -> LXSourceDeclaration {
@@ -308,18 +463,18 @@ public actor LXSourceRuntime {
         let profile = ScriptAssets.profiles.appendingPathComponent("lx-" + source.id, isDirectory: true)
         let session = try await ScriptSession.start(module: "assets://lx/lx.js", supplied: ["lx://script": script, "lx://info": info],
                                                     profile: profile, label: "lx " + source.info.name)
-        guard generations[source.id] == generation, !Task.isCancelled else { session.close(); throw CancellationError() }
+        guard generations[source.id] == generation, !Task.isCancelled else { await session.closeAndWait(); throw CancellationError() }
         let remaining = deadline.timeIntervalSinceNow
-        guard remaining > 0 else { session.close(); throw MusicProviderError.timeout }
+        guard remaining > 0 else { await session.closeAndWait(); throw MusicProviderError.timeout }
         let envelope = await session.evaluate("__lx.load()", within: remaining, cancellable: true)
-        guard generations[source.id] == generation, !Task.isCancelled else { session.close(); throw CancellationError() }
+        guard generations[source.id] == generation, !Task.isCancelled else { await session.closeAndWait(); throw CancellationError() }
         guard let sources = envelope["value"]?["sources"]?.object else {
-            session.close()
+            await session.closeAndWait()
             let reason = envelope["value"]?["error"]?.string ?? envelope["error"]?.string ?? ""
             throw TVError.unsupported(L10n.text("The LX Music source did not start: %@", String(reason.prefix(200))))
         }
         let actions = envelope["value"]?["actions"]?.object ?? [:]
-        let declaration = LXSourceDeclaration(sources: sources.mapValues { $0.array?.compactMap(\.string) ?? [] },
+        let declaration = LXSourceDeclaration(updateURL: envelope["value"]?["updateURL"]?.string.flatMap { MusicSourceUpdates.webURL($0) }, sources: sources.mapValues { $0.array?.compactMap(\.string) ?? [] },
                                               actions: actions.mapValues { $0.array?.compactMap(\.string) ?? [] })
         declarations[source.id] = declaration
         keep(session, for: source.id)
@@ -327,6 +482,10 @@ public actor LXSourceRuntime {
     }
 
     func declaration(_ source: LXSource, library: LXSourceLibrary, seconds: Double = 4) async throws -> LXSourceDeclaration {
+        let revision = try operations.begin()
+        defer { operations.end() }
+        try operations.check(revision)
+
         try Task.checkCancellation()
         if let declaration = declarations[source.id], sessions[source.id] != nil { return declaration }
         if let work = starting[source.id], !work.isCancelled {
@@ -341,11 +500,13 @@ public actor LXSourceRuntime {
             try Task.checkCancellation()
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { throw MusicProviderError.timeout }
-            return try await boot(source, script: script, generation: generation, seconds: remaining)
+            let installed = library.sources.first { $0.id == source.id } ?? source
+            return try await boot(installed, script: script, generation: generation, seconds: remaining)
         }
         starting[source.id] = work
         do {
             let result = try await awaitStartup(work, sourceID: source.id)
+            try operations.check(revision)
             if generations[source.id] == generation { starting[source.id] = nil }
             library.record(result, sourceID: source.id)
             try Task.checkCancellation()
@@ -376,6 +537,10 @@ public actor LXSourceRuntime {
 
     private func evaluate(_ source: LXSource, library: LXSourceLibrary, key: String, action: String,
                           quality: String? = nil, musicInfo: [String: JSONValue], seconds: Double) async throws -> JSONValue {
+        let revision = try operations.begin()
+        defer { operations.end() }
+        try operations.check(revision)
+
         active[source.id, default: 0] += 1
         defer { active[source.id, default: 1] -= 1; trimIdleSessions() }
         let deadline = Date().addingTimeInterval(seconds)
@@ -393,6 +558,10 @@ public actor LXSourceRuntime {
         let envelope = await session.evaluate("__lx.\(action)(\(json))", within: remaining, cancellable: true)
         if Task.isCancelled {
             throw CancellationError()
+        }
+        try operations.check(revision)
+        if let address = envelope["value"]?["updateURL"]?.string, let url = MusicSourceUpdates.webURL(address) {
+            library.recordUpdateURL(url, sourceID: source.id)
         }
         if let value = envelope["value"], value["error"] == nil { return value }
         let reason = envelope["error"]?.string ?? envelope["value"]?["error"]?.string ?? ""
@@ -418,13 +587,35 @@ public actor LXSourceRuntime {
         return lyric
     }
 
+    public func prepareForBackupRestore() async {
+        await operations.prepare()
+        let work = Array(starting.values)
+        for task in work { task.cancel() }
+        for task in work { _ = try? await task.value }
+        for id in Array(sessions.keys) { close(id) }
+        await drainClosures()
+    }
+    public func resumeAfterBackup() { operations.resume() }
+
+    func discardValidation(_ id: String) async {
+        close(id)
+        await drainClosures()
+        try? FileManager.default.removeItem(at: ScriptAssets.profiles.appendingPathComponent("lx-" + id, isDirectory: true))
+    }
+
     func close(_ id: String) {
         starting.removeValue(forKey: id)?.cancel()
-        startupWaiters[id] = nil
-        sessions.removeValue(forKey: id)?.close()
+        generations[id] = nil; startupWaiters[id] = nil
         declarations[id] = nil
-        generations[id] = nil
+        if let session = sessions.removeValue(forKey: id) {
+            let token = UUID()
+            closing[token] = Task { await session.closeAndWait(); self.closed(token) }
+        }
         recent.removeAll { $0 == id }
+    }
+    private func closed(_ token: UUID) { closing[token] = nil }
+    private func drainClosures() async {
+        while !closing.isEmpty { for task in Array(closing.values) { await task.value } }
     }
 
     private func keep(_ session: ScriptSession, for id: String) {
@@ -508,7 +699,7 @@ public struct LXMusicProvider: MusicStreamProvider {
 
     public func candidates(songID: String, platform: MusicPlatform) -> [MusicCandidate] {
         sources.filter { $0.actions == nil || $0.sources[LXSourceKey.key(platform)] != nil }.map {
-            MusicCandidate(platform: platform, songID: songID, provider: id, sourceID: $0.id, sourceName: $0.info.name)
+            MusicCandidate(platform: platform, songID: songID, provider: id, sourceID: $0.id, sourceName: $0.info.name, sourcePriority: $0.priority)
         }
     }
 
@@ -541,10 +732,25 @@ public struct LXMusicProvider: MusicStreamProvider {
         }
         ranked.sort {
             if $0.cooling != $1.cooling { return !$0.cooling }
+            if $0.source.priority != nil || $1.source.priority != nil {
+                return ($0.source.priority ?? Int.max) < ($1.source.priority ?? Int.max)
+            }
             if $0.success != $1.success { return ($0.success ?? .distantPast) > ($1.success ?? .distantPast) }
             return $0.index < $1.index
         }
         let ordered = ranked.map(\.source)
+        if ordered.contains(where: { $0.priority != nil }) {
+            var failures: [MusicProviderError] = []
+            for source in ordered {
+                try Task.checkCancellation()
+                guard deadline.timeIntervalSinceNow > 0.3 else { break }
+                do {
+                    return try await lookup(source, key: key, platform: platform, track: track, quality: quality,
+                                            info: info, deadline: min(deadline, Date().addingTimeInterval(4)))
+                } catch { failures.append(MusicProviderError(error)) }
+            }
+            throw MusicResolver.summary(failures, budgetSpent: deadline.timeIntervalSinceNow <= 0.3)
+        }
         return try await withThrowingTaskGroup(of: Result<ResolvedMusicStream, MusicProviderError>.self) { group in
             var cursor = 0
             func launch() {

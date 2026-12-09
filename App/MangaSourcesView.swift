@@ -671,6 +671,7 @@ private struct MangaSettingField: View {
 extension MangaSources {
     /// A source list's name in Settings: Venera's by name, any other by its host.
     static func title(of url: URL) -> String {
-        url == veneraRepository ? L10n.text("Venera Source List") : (url.host() ?? url.absoluteString)
+        if isLocalRepository(url) { return url.deletingPathExtension().lastPathComponent }
+        return url == veneraRepository ? L10n.text("Venera Source List") : (url.host() ?? url.absoluteString)
     }
 }

@@ -62,6 +62,11 @@ private final class PosterMemory: @unchecked Sendable {
             cost += bytes
         }
         mutating func removeAll() { entries.removeAll(); cost = 0 }
+        mutating func removeSearchThumbnails() {
+            for key in entries.keys.filter({ (entries[$0]?.bitmap.maxPixels ?? Int.max) <= 360 }) {
+                if let removed = entries.removeValue(forKey: key) { cost -= removed.cost }
+            }
+        }
     }
     private var cache = Bucket(countLimit: 96, costLimit: 48 * 1024 * 1024)
     // Large backdrops/logos must not evict all of a visible catalog's small covers.
@@ -96,6 +101,7 @@ private final class PosterMemory: @unchecked Sendable {
             else { artwork.store(bitmap, for: request.memoryKey) }
         }
     }
+    func releaseSearchThumbnails() { lock.withLock { cache.removeSearchThumbnails() } }
 }
 
 actor PosterLoader {
@@ -114,6 +120,7 @@ actor PosterLoader {
     nonisolated static func cached(_ resource: PosterResource, maxPixels: Int = 720) -> PosterBitmap? {
         PosterMemory.shared.image(for: PosterArtworkRequest(resource, maxPixels: maxPixels))
     }
+    nonisolated static func releaseSearchThumbnails() { PosterMemory.shared.releaseSearchThumbnails() }
 
     func load(_ resource: PosterResource, maxPixels: Int = 720) async throws -> PosterBitmap {
         try Task.checkCancellation()
@@ -189,19 +196,45 @@ actor PosterLoader {
     }
 
     private nonisolated static func read(_ request: PosterArtworkRequest, revision: UInt64) async throws -> PosterBitmap {
+        do { return try await readOnce(request, revision: revision, reload: false) }
+        catch {
+            try Task.checkCancellation()
+            guard !(error is CancellationError), (error as? URLError)?.code != .cancelled,
+                  ["http", "https"].contains(request.resource.url.scheme?.lowercased() ?? ""),
+                  revision == MediaCache.shared.revision else { throw error }
+            // Keep this retry inside the shared request, so two visible cells still
+            // issue only two attempts. The last disappearing waiter cancels the delay.
+            try await Task.sleep(for: .milliseconds(450))
+            try Task.checkCancellation()
+            return try await readOnce(request, revision: revision, reload: true)
+        }
+    }
+
+    private nonisolated static func readOnce(_ request: PosterArtworkRequest, revision: UInt64, reload: Bool) async throws -> PosterBitmap {
         try Task.checkCancellation()
         let resource = request.resource
         let disk = MediaCache.shared
         let ticket = disk.ticket()
         let scope = PosterResource.artworkScope(resource.url)
-        let cached = disk.data(for: resource.cacheKey, kind: .artwork, scope: scope)
+        let cached = reload ? nil : disk.data(for: resource.cacheKey, kind: .artwork, scope: scope)
         let data: Data
         if let cached { data = cached }
         else if resource.url.scheme?.lowercased() == "data" {
             guard let embedded = PosterResource.inlineImageData(for: resource.url) else { throw URLError(.cannotDecodeContentData) }
             data = embedded
-        } else if let saved = try? Data(contentsOf: MusicDownloadLibrary.artworkFile(for: resource.url)) { data = saved }
-        else { data = try await TMDBServiceSettings.artworkData(for: resource.url, headers: resource.headers) }
+        } else if !reload, let saved = try? Data(contentsOf: MusicDownloadLibrary.artworkFile(for: resource.url)) { data = saved }
+        else {
+            var headers = resource.headers
+            if reload {
+                // A corrupt encoded cover must not be decoded from the same cache
+                // twice. Replace its disk entry only after a fresh successful decode.
+                var request = URLRequest(url: resource.url)
+                request.allHTTPHeaderFields = headers
+                URLCache.shared.removeCachedResponse(for: request)
+                headers["Cache-Control"] = "no-cache"
+            }
+            data = try await TMDBServiceSettings.artworkData(for: resource.url, headers: headers)
+        }
         try Task.checkCancellation()
         guard revision == disk.revision else { throw CancellationError() }
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),

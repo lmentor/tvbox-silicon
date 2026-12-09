@@ -52,4 +52,9 @@ export class SourceFence {
         }
         return { completed: true };
     }
+    async cancelAllAndWait() {
+        const active = [...this.entries.values()].filter(entry => !entry.done);
+        for (const entry of active) entry.controller?.abort();
+        await Promise.all(active.map(entry => entry.completed));
+    }
 }

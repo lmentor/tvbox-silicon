@@ -912,7 +912,7 @@ struct DanmakuListView: View {
                 .autocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
-                .submitLabel(.search)
+                .submitLabel(.search).onSubmit(dismissAppKeyboard)
                 #endif
             if !query.isEmpty {
                 Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }

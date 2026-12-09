@@ -8,6 +8,7 @@ import TVCore
 struct LocalCatalogEpisodePanel<Metadata: View, EpisodeContent: View>: View {
     let input: LocalCatalogEpisodeSnapshot.Input
     let owner: String
+    var watchedEpisodeID: Episode.ID? = nil
     let loading: Bool
     @ViewBuilder let metadata: () -> Metadata
     @ViewBuilder let episode: (LocalCatalogDetailEpisode, Bool) -> EpisodeContent
@@ -16,6 +17,9 @@ struct LocalCatalogEpisodePanel<Metadata: View, EpisodeContent: View>: View {
     @State private var groupOwner: String?
     @State private var list = false
     @State private var prepared: LocalCatalogEpisodeSnapshot?
+    @State private var positionedOwner: String?
+    @State private var positionedEpisodeID: Episode.ID?
+    @State private var revealRevision = UUID()
 
     var body: some View {
         WithPerceptionTracking {
@@ -31,20 +35,27 @@ struct LocalCatalogEpisodePanel<Metadata: View, EpisodeContent: View>: View {
                         Text("剧集").font(.headline)
                         Text("\(input.episodes.count) 集").font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
                         if count > 1 {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 5) {
-                                    ForEach(0..<count, id: \.self) { index in
-                                        let start = index * LocalCatalogDetailRules.groupSize + 1
-                                        let end = min((index + 1) * LocalCatalogDetailRules.groupSize, input.episodes.count)
-                                        Button { groupOwner = owner; selectedGroup = index } label: {
-                                            Text(start == end ? "\(start)" : "\(start)-\(end)")
-                                                .font(.system(size: 11)).monospacedDigit().padding(.horizontal, 10).frame(minHeight: 44)
-                                                .foregroundStyle(index == group ? Brand.accent : Color.secondary)
-                                                .background(index == group ? Brand.accent.opacity(0.1) : Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-                                                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(index == group ? Brand.accent.opacity(0.45) : Color.primary.opacity(0.12), lineWidth: 0.5) }
-                                        }.buttonStyle(.plain).accessibilityLabel("剧集分段 \(start) 到 \(end)")
-                                            .accessibilityAddTraits(index == group ? .isSelected : [])
-                                            .accessibilityIdentifier("detail.episodeGroup.\(index)")
+                            ScrollViewReader { groupProxy in
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 5) {
+                                        ForEach(0..<count, id: \.self) { index in
+                                            let start = index * LocalCatalogDetailRules.groupSize + 1
+                                            let end = min((index + 1) * LocalCatalogDetailRules.groupSize, input.episodes.count)
+                                            Button { groupOwner = owner; selectedGroup = index } label: {
+                                                Text(start == end ? "\(start)" : "\(start)-\(end)")
+                                                    .font(.system(size: 11)).monospacedDigit().padding(.horizontal, 10).frame(minHeight: 44)
+                                                    .foregroundStyle(index == group ? Brand.accent : Color.secondary)
+                                                    .background(index == group ? Brand.accent.opacity(0.1) : Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                                                    .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(index == group ? Brand.accent.opacity(0.45) : Color.primary.opacity(0.12), lineWidth: 0.5) }
+                                            }.buttonStyle(.plain).accessibilityLabel("剧集分段 \(start) 到 \(end)")
+                                                .accessibilityAddTraits(index == group ? .isSelected : [])
+                                                .accessibilityIdentifier("detail.episodeGroup.\(index)")
+                                                .id(index)
+                                        }
+                                    }
+                                    .background {
+                                        IPTVPanelInitialReveal(target: group) { groupProxy.scrollTo($0, anchor: .center) }
+                                            .id("\(owner):\(group)")
                                     }
                                 }
                             }
@@ -75,25 +86,49 @@ struct LocalCatalogEpisodePanel<Metadata: View, EpisodeContent: View>: View {
                 if snapshot == nil {
                     ProgressView().frame(maxWidth: .infinity).frame(height: 80)
                 } else if list {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10, alignment: .top)], spacing: 10) {
-                        ForEach(visible) { value in WithPerceptionTracking { episode(value, true) } }
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10, alignment: .top)], spacing: 10) {
+                                ForEach(visible) { value in WithPerceptionTracking { episode(value, true) }.id(value.id) }
+                            }
+                            .background { reveal(in: visible, proxy: proxy) }
+                        }.frame(height: min(420, CGFloat((visible.count + 1) / 2) * 74))
                     }
                 } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(alignment: .top, spacing: 16) {
-                            ForEach(visible) { value in WithPerceptionTracking { episode(value, false) } }
-                        }.padding(.vertical, 2)
-                    }.id("\(owner):\(group):\(reversesEpisodes)")
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: 16) {
+                                ForEach(visible) { value in WithPerceptionTracking { episode(value, false) }.id(value.id) }
+                            }.padding(.vertical, 2)
+                                .background { reveal(in: visible, proxy: proxy) }
+                        }.id("\(owner):\(group):\(reversesEpisodes)")
+                    }
                 }
             }
             .task(id: input) {
                 guard prepared?.input != input else { return }
                 guard let value = await LocalCatalogEpisodeSnapshot.prepare(input), !Task.isCancelled else { return }
                 prepared = value
+                restoreHistoryPosition(value)
             }
-            .appOnChange(of: owner) { _, value in groupOwner = value; selectedGroup = 0 }
+            .appOnChange(of: owner) { _, _ in restoreHistoryPosition(prepared?.input == input ? prepared : nil) }
+            .appOnChange(of: watchedEpisodeID) { _, _ in restoreHistoryPosition(prepared?.input == input ? prepared : nil) }
             .accessibilityIdentifier("detail.episodes")
         }
+    }
+
+    private func restoreHistoryPosition(_ snapshot: LocalCatalogEpisodeSnapshot?) {
+        guard let snapshot, positionedOwner != owner || positionedEpisodeID != watchedEpisodeID else { return }
+        groupOwner = owner
+        selectedGroup = watchedEpisodeID.flatMap { snapshot.group(containing: $0) } ?? 0
+        positionedOwner = owner; positionedEpisodeID = watchedEpisodeID
+        revealRevision = UUID()
+    }
+
+    private func reveal(in visible: [LocalCatalogDetailEpisode], proxy: ScrollViewProxy) -> some View {
+        let target = watchedEpisodeID.flatMap { id in visible.first(where: { $0.id == id })?.id }
+        return IPTVPanelInitialReveal(target: target) { proxy.scrollTo($0, anchor: .center) }
+            .id(revealRevision)
     }
 }
 #endif

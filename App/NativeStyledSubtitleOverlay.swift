@@ -178,17 +178,19 @@ struct PlayerSubtitlePresentation {
     var styledParts: [SubtitlePart] = []
     var sourceTime = 0.0
     var bitmaps: [KSPlaybackSubtitleBitmap] = []
+    var rendersASS = false
 
     func dialogueParts(style: SubtitleStyle) -> [SubtitlePart] {
-        guard !style.overrideAssStyle else { return [] }
+        guard !style.overrideAssStyle, !rendersASS else { return [] }
         return styledParts.filter { NativeStyledSubtitleGeometry.isDialogue($0) && $0.text != nil &&
             $0.animation.opacity(at: sourceTime - $0.start, duration: max(0, $0.end - $0.start)) > 0 }
     }
     func authoredParts(style: SubtitleStyle) -> [SubtitlePart] {
-        style.overrideAssStyle ? [] : styledParts.filter { !NativeStyledSubtitleGeometry.isDialogue($0) }
+        style.overrideAssStyle || rendersASS ? [] : styledParts.filter { !NativeStyledSubtitleGeometry.isDialogue($0) }
     }
     func plainLines(style: SubtitleStyle) -> [String] {
-        style.overrideAssStyle || styledParts.isEmpty ? lines : []
+        if rendersASS && !style.overrideAssStyle { return [] }
+        return style.overrideAssStyle || styledParts.isEmpty ? lines : []
     }
 }
 
@@ -203,11 +205,12 @@ struct PlayerCombinedSubtitleOverlay: View {
     var body: some View {
         GeometryReader { proxy in
             let picture = videoAspect.pictureFrame(in: proxy.size, source: pictureSize)
+            let viewport = CGRect(origin: .zero, size: proxy.size)
             let shown = style.clamped
             let mainParts = primary.dialogueParts(style: shown)
             let secondParts = secondary.dialogueParts(style: shown)
-            let mainBitmaps = dialogueBitmaps(primary.bitmaps, picture: picture)
-            let secondBitmaps = dialogueBitmaps(secondary.bitmaps, picture: picture)
+            let mainBitmaps = dialogueBitmaps(primary.bitmaps, picture: picture, viewport: viewport)
+            let secondBitmaps = dialogueBitmaps(secondary.bitmaps, picture: picture, viewport: viewport)
             let paired = (!primary.plainLines(style: shown).isEmpty || !mainParts.isEmpty || !mainBitmaps.isEmpty) &&
                 (!secondary.plainLines(style: shown).isEmpty || !secondParts.isEmpty || !secondBitmaps.isEmpty)
             let letters = max(4, picture.height * shown.size / 100)
@@ -216,17 +219,17 @@ struct PlayerCombinedSubtitleOverlay: View {
             PlayerSubtitlePairLayout(style: shown, picture: picture, viewport: proxy.size,
                 bottomInset: subtitleBottomInset(in: proxy), normalLineHeight: lineHeight) {
                 PlayerDialogueSubtitleContent(lines: primary.plainLines(style: shown), parts: mainParts,
-                    bitmaps: paired ? mainBitmaps : [], picture: picture, style: shown, time: primary.sourceTime, scale: 1)
+                    bitmaps: paired ? mainBitmaps : [], picture: picture, viewport: viewport, style: shown, time: primary.sourceTime, scale: 1)
                 PlayerDialogueSubtitleContent(lines: secondary.plainLines(style: shown), parts: secondParts,
-                    bitmaps: paired ? secondBitmaps : [], picture: picture, style: shown, time: secondary.sourceTime,
+                    bitmaps: paired ? secondBitmaps : [], picture: picture, viewport: viewport, style: shown, time: secondary.sourceTime,
                     scale: SubtitlePairGeometry.secondaryScale)
             }
             NativeStyledSubtitleOverlay(parts: primary.authoredParts(style: shown), pictureSize: pictureSize,
                 fills: fills, explicitPicture: picture, time: primary.sourceTime)
             NativeStyledSubtitleOverlay(parts: secondary.authoredParts(style: shown), pictureSize: pictureSize,
                 fills: fills, explicitPicture: picture, secondary: true, time: secondary.sourceTime)
-            ForEach(Array((paired ? authoredBitmaps(primary.bitmaps + secondary.bitmaps, picture: picture) : primary.bitmaps + secondary.bitmaps).enumerated()), id: \.offset) { _, bitmap in
-                if let rectangle = bitmapRectangle(bitmap, picture: picture) {
+            ForEach(Array((paired ? authoredBitmaps(primary.bitmaps + secondary.bitmaps, picture: picture, viewport: viewport) : primary.bitmaps + secondary.bitmaps).enumerated()), id: \.offset) { _, bitmap in
+                if let rectangle = bitmapRectangle(bitmap, picture: picture, viewport: viewport) {
                     Image(uiImage: bitmap.image).resizable().frame(width: rectangle.width, height: rectangle.height)
                         .position(x: rectangle.midX, y: rectangle.midY).opacity(shown.opacity)
                 }
@@ -234,14 +237,14 @@ struct PlayerCombinedSubtitleOverlay: View {
         }.clipped().allowsHitTesting(false).accessibilityHidden(true)
             .onReceive(NotificationCenter.default.publisher(for: SubtitleStyle.changed)) { _ in style = SubtitleStyle.load() }
     }
-    private func bitmapRectangle(_ bitmap: KSPlaybackSubtitleBitmap, picture: CGRect) -> CGRect? {
-        SubtitleBitmapGeometry.rectangle(origin: bitmap.origin, imageSize: bitmap.image.size, canvasSize: bitmap.canvasSize, picture: picture)
+    private func bitmapRectangle(_ bitmap: KSPlaybackSubtitleBitmap, picture: CGRect, viewport: CGRect) -> CGRect? {
+        SubtitleBitmapGeometry.rectangle(origin: bitmap.origin, imageSize: bitmap.image.size, canvasSize: bitmap.canvasSize, picture: picture, isPGS: bitmap.isPGS, viewport: viewport)
     }
-    private func dialogueBitmaps(_ bitmaps: [KSPlaybackSubtitleBitmap], picture: CGRect) -> [KSPlaybackSubtitleBitmap] {
-        bitmaps.filter { bitmapRectangle($0, picture: picture).map { SubtitleBitmapGeometry.isBottomDialogue($0, in: picture) } ?? false }
+    private func dialogueBitmaps(_ bitmaps: [KSPlaybackSubtitleBitmap], picture: CGRect, viewport: CGRect) -> [KSPlaybackSubtitleBitmap] {
+        bitmaps.filter { !$0.isASS && (bitmapRectangle($0, picture: picture, viewport: viewport).map { SubtitleBitmapGeometry.isBottomDialogue($0, in: picture) } ?? false) }
     }
-    private func authoredBitmaps(_ bitmaps: [KSPlaybackSubtitleBitmap], picture: CGRect) -> [KSPlaybackSubtitleBitmap] {
-        bitmaps.filter { bitmapRectangle($0, picture: picture).map { !SubtitleBitmapGeometry.isBottomDialogue($0, in: picture) } ?? false }
+    private func authoredBitmaps(_ bitmaps: [KSPlaybackSubtitleBitmap], picture: CGRect, viewport: CGRect) -> [KSPlaybackSubtitleBitmap] {
+        bitmaps.filter { $0.isASS || (bitmapRectangle($0, picture: picture, viewport: viewport).map { !SubtitleBitmapGeometry.isBottomDialogue($0, in: picture) } ?? false) }
     }
 }
 
@@ -274,6 +277,7 @@ private struct PlayerDialogueSubtitleContent: View {
     let parts: [SubtitlePart]
     let bitmaps: [KSPlaybackSubtitleBitmap]
     let picture: CGRect
+    let viewport: CGRect
     let style: SubtitleStyle
     let time: Double
     let scale: CGFloat
@@ -291,7 +295,7 @@ private struct PlayerDialogueSubtitleContent: View {
             }
             ForEach(Array(bitmaps.enumerated()), id: \.offset) { _, bitmap in
                 if let rectangle = SubtitleBitmapGeometry.rectangle(origin: bitmap.origin, imageSize: bitmap.image.size,
-                    canvasSize: bitmap.canvasSize, picture: picture) {
+                    canvasSize: bitmap.canvasSize, picture: picture, isPGS: bitmap.isPGS, viewport: viewport) {
                     Image(uiImage: bitmap.image).resizable()
                         .frame(width: rectangle.width * scale, height: rectangle.height * scale).opacity(style.opacity)
                 }

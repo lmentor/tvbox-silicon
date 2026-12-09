@@ -6,7 +6,7 @@ import TVCore
 
 /// Installs Mac updates in place with Sparkle and relaunches. The release feed (`Updates`) still decides
 /// what to announce and shows the sheet; this downloads, checks and swaps the app. Sparkle reads an appcast
-/// made at release time from the notarized DMGs (Scripts/make-appcast.sh) and only installs an update
+/// made at release time from the notarized DMGs (the release feed generator) and only installs an update
 /// signed with the EdDSA key in Info.plist and by the same Developer ID as this app.
 ///
 /// With automatic installs on (the default), Sparkle downloads new versions in the background and puts them
@@ -51,11 +51,7 @@ import TVCore
     /// the build in DerivedData.
     static func make(defaults: UserDefaults = .standard) -> MacUpdater? {
         guard !Distribution.isAppStore else { return nil }
-        #if DEBUG
-        return nil
-        #else
         return MacUpdater(feed: ReleaseFeed.appcastAddress, defaults: defaults)
-        #endif
     }
 
     private init(feed: URL, defaults: UserDefaults) {

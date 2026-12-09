@@ -142,7 +142,6 @@ import TVCore
                 guard self.catalog.enabled else { return }
                 if await self.restoreHistorySelection() { return }
                 guard active == self.generation, !Task.isCancelled, !self.catalog.selection.hasExplicitChoice else { return }
-                if self.historySelection != nil { await self.matchCatalogAutomatically(); return }
                 if let saved = self.rememberedFeed(), let source = self.selectedCatalogSource {
                     do { try await self.prepareRemembered(saved, source: source); return }
                     catch {
@@ -151,10 +150,14 @@ import TVCore
                         if self.catalog.selection.origin == .cleared { self.catalog.selection = DanmakuTrackSelection() }
                     }
                 }
+                // History stores a document or stable catalog identity, while the
+                // provider may return a renewed feed on every playback resolution.
+                // An evicted document must still take that same source path.
                 if self.descriptor != nil, LocalDanmakuPreferences.builtinEnabled() {
-                    do { try await self.useSource(); return }
+                    do { if try await self.useSource() { return } }
                     catch { guard active == self.generation, !Task.isCancelled else { return } }
                 }
+                guard active == self.generation, !Task.isCancelled, !self.catalog.selection.hasExplicitChoice else { return }
                 await self.matchCatalogAutomatically()
             } catch { if active == self.generation, !Task.isCancelled { self.setStatus("弹幕服务暂不可用，可在弹幕面板重试", kind: .warning) } }
         }
@@ -435,9 +438,9 @@ import TVCore
         let params = serviceParams
         Task { _ = try? await MobileMediaServices.call("live.stop", params) }
     }
-    func useSource() async throws {
-        guard let descriptor, ready, catalog.enabled, LocalDanmakuPreferences.builtinEnabled() else { return }
-        guard !catalog.selection.hasExplicitChoice else { return }
+    @discardableResult func useSource() async throws -> Bool {
+        guard let descriptor, ready, catalog.enabled, LocalDanmakuPreferences.builtinEnabled() else { return false }
+        guard !catalog.selection.hasExplicitChoice else { return false }
         let active = generation
         nativeManual = false; usesBuiltinSource = true; selectedCatalogSource = nil; catalog.sourceSelected()
         let ticket = catalog.selection.ticket
@@ -449,16 +452,18 @@ import TVCore
             liveSequence = 0
             rawLiveComments = []; comments = []; revision = UUID()
             liveEnabled = catalog.enabled; isLive = true; indexed = false; setStatus("正在连接实时弹幕")
+            return true
         } else if let feed = descriptor.feed {
             // Bilibili protobuf stays on the established native segmented loader.
             if DanmakuSource.bilibiliCID(feed) != nil {
                 if let channel { DanmakuSource.register(channel.url, feed: feed, duration: nil) }
                 setStatus("正在加载订阅弹幕")
                 await catalog.nativeSourceReload?()
-                return
+                return active == generation && sourceCommentCount > 0
             }
-            try await prepare(["url": .string(feed), "headers": .object(descriptor.headers.mapValues(JSONValue.string))], manual: false)
+            return try await prepare(["url": .string(feed), "headers": .object(descriptor.headers.mapValues(JSONValue.string))], manual: false) > 0
         }
+        return false
     }
     func prepareFeed(_ address: String, headers: [String: String] = [:]) async throws {
         try await prepare(["url": .string(address), "headers": .object(headers.mapValues(JSONValue.string))], manual: true)

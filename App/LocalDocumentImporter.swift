@@ -10,8 +10,10 @@ extension View {
     func localDocumentImporter(isPresented: Binding<Bool>, kind: LocalDocumentSelectionKind,
                                completion: @escaping (Result<LocalDocumentSelection, Error>) -> Void,
                                cancelled: @escaping () -> Void = {}) -> some View {
-        background {
-            LocalDocumentImporter(isPresented: isPresented, kind: kind, completion: completion, cancelled: cancelled)
+        // A change to the binding alone must update this view, even if no other label changes.
+        let requested = isPresented.wrappedValue
+        return background {
+            LocalDocumentImporter(isPresented: isPresented, requested: requested, kind: kind, completion: completion, cancelled: cancelled)
                 .frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
         }
     }
@@ -19,6 +21,7 @@ extension View {
 
 private struct LocalDocumentImporter: UIViewControllerRepresentable {
     @Binding var isPresented: Bool
+    let requested: Bool
     let kind: LocalDocumentSelectionKind
     let completion: (Result<LocalDocumentSelection, Error>) -> Void
     let cancelled: () -> Void
@@ -32,7 +35,7 @@ private struct LocalDocumentImporter: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ controller: AnchorController, context: Context) {
         context.coordinator.parent = self
-        context.coordinator.requestPresentation()
+        context.coordinator.requestPresentation(if: requested)
     }
     static func dismantleUIViewController(_ controller: AnchorController, coordinator: Coordinator) {
         controller.lifecycle = nil
@@ -65,9 +68,9 @@ private struct LocalDocumentImporter: UIViewControllerRepresentable {
         private var invalidated = false
         init(_ parent: LocalDocumentImporter) { self.parent = parent }
 
-        func requestPresentation() {
+        func requestPresentation(if requested: Bool = true) {
             // Defer state updates out of SwiftUI's representable update, without a timed retry.
-            guard !scheduled, !invalidated else { return }
+            guard !scheduled, !invalidated, requested || session != nil else { return }
             scheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }

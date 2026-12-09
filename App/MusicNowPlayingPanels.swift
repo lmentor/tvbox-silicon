@@ -31,20 +31,27 @@ struct MusicNowPlayingLyrics: View {
                     ScrollViewReader { reader in
                         WithPerceptionTracking {
                             ScrollView(showsIndicators: false) {
-                                LazyVStack(alignment: centered ? .center : .leading, spacing: lineSpacing) {
-                                    ForEach(Array(lyrics.lines.enumerated()), id: \.offset) { index, line in
-                                        WithPerceptionTracking {
-                                            lyricLine(line, index: index, synced: lyrics.synced, active: music.currentLyric) {
-                                                guard lyrics.synced else { return }
-                                                music.seek(toLyric: line); followsPlayback = true
-                                                withAnimation(reduceMotion ? nil : .appSmooth(duration: 0.5)) { reader.scrollTo(index, anchor: anchor) }
-                                            }.id(index)
+                                Group {
+                                    // Ordinary songs have a bounded number of lyric lines. Lay
+                                    // out their targets together so restoring into the middle
+                                    // never depends on a distant lazy row being created first.
+                                    if lyrics.lines.count <= 400 {
+                                        VStack(alignment: centered ? .center : .leading, spacing: lineSpacing) {
+                                            lyricContent(lyrics, reader: reader)
+                                        }
+                                    } else {
+                                        LazyVStack(alignment: centered ? .center : .leading, spacing: lineSpacing) {
+                                            lyricContent(lyrics, reader: reader)
                                         }
                                     }
-                                    Text(L10n.text("Lyrics from %@", lyrics.platform.name)).font(.caption2).foregroundStyle(.white.opacity(0.3)).padding(.top, 8)
                                 }
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, centered ? max(20, geometry.size.height / 2 - 30) : 28)
+                                .background {
+                                    GeometryReader { content in
+                                        Color.clear.preference(key: MusicLyricsContentSize.self, value: content.size)
+                                    }
+                                }
                             }
                             .simultaneousGesture(DragGesture(minimumDistance: 8).updating($dragging) { _, dragging, _ in dragging = true }
                                 .onChanged { _ in followsPlayback = false })
@@ -53,8 +60,18 @@ struct MusicNowPlayingLyrics: View {
                                                  startPoint: .top, endPoint: .bottom))
                             .task(id: lyrics) {
                                 followsPlayback = true
-                                try? await Task.sleep(for: .milliseconds(60))
-                                guard !Task.isCancelled, !dragging else { return }
+                                guard !dragging else { return }
+                                reader.scrollTo(music.currentLyric ?? 0, anchor: anchor)
+                            }
+                            .onPreferenceChange(MusicLyricsContentSize.self) { size in
+                                // The initial clock/lyrics can arrive before layout. Recenter
+                                // from the current clock once real targets have geometry;
+                                // ordinary time ticks do not change this size preference.
+                                guard size.height > 0, !dragging, followsPlayback else { return }
+                                reader.scrollTo(music.currentLyric ?? 0, anchor: anchor)
+                            }
+                            .appOnChange(of: geometry.size) { _, _ in
+                                guard !dragging, followsPlayback else { return }
                                 reader.scrollTo(music.currentLyric ?? 0, anchor: anchor)
                             }
                             .appOnChange(of: music.currentLyric) { _, index in
@@ -99,6 +116,24 @@ struct MusicNowPlayingLyrics: View {
             }
         }
     }
+
+    @ViewBuilder private func lyricContent(_ lyrics: MusicLyrics, reader: ScrollViewProxy) -> some View {
+        ForEach(Array(lyrics.lines.enumerated()), id: \.offset) { index, line in
+            WithPerceptionTracking {
+                lyricLine(line, index: index, synced: lyrics.synced, active: store.music.currentLyric) {
+                    guard lyrics.synced else { return }
+                    store.music.seek(toLyric: line); followsPlayback = true
+                    withAnimation(reduceMotion ? nil : .appSmooth(duration: 0.5)) { reader.scrollTo(index, anchor: anchor) }
+                }
+            }
+            // Register the target outside the observation wrapper as well for
+            // the lazy fallback used by unusually long lyric documents.
+            .id(index)
+        }
+        Text(L10n.text("Lyrics from %@", lyrics.platform.name))
+            .font(.caption2).foregroundStyle(.white.opacity(0.3)).padding(.top, 8)
+    }
+
     private func lyricLine(_ line: MusicLyricLine, index: Int, synced: Bool, active: Int?, seek: @escaping () -> Void) -> some View {
         let selected = !synced || index == active
         let distance = active.map { abs($0 - index) } ?? 1
@@ -130,7 +165,13 @@ struct MusicNowPlayingLyrics: View {
     }
 }
 
-/// The songs after this one in what is playing; tapping one plays it.
+private struct MusicLyricsContentSize: PreferenceKey {
+    static var defaultValue: CGSize { .zero }
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) { value = nextValue() }
+}
+
+/// The playback queue; tapping a row plays it and the trailing control removes
+/// only that occurrence, including duplicate songs.
 struct MusicUpNext: View {
     @Environment(Store.self) private var store
 
@@ -138,8 +179,8 @@ struct MusicUpNext: View {
         WithPerceptionTracking {
             let music = store.music
             let queue = music.queue
-            let upcoming = queue.map { queue in Array(queue.tracks.enumerated()).filter { $0.offset > queue.index } } ?? []
-            if upcoming.isEmpty {
+            let entries = queue.map { Array($0.tracks.enumerated()) } ?? []
+            if entries.isEmpty {
                 AppContentUnavailableView(L10n.text("Nothing Up Next"), systemImage: "list.bullet",
                                        description: Text(L10n.text("Play a song from search results, an album or a playlist, and the songs after it play next.")))
             } else {
@@ -147,25 +188,42 @@ struct MusicUpNext: View {
                     WithPerceptionTracking {
                         LazyVStack(alignment: .leading, spacing: 2) {
                             WithPerceptionTracking {
-                                Text(L10n.text("Up Next")).font(.headline).padding(.bottom, 6)
-                                ForEach(upcoming, id: \.offset) { index, track in
+                                Text("播放列表").font(.headline).padding(.bottom, 6)
+                                ForEach(entries, id: \.offset) { index, track in
                                     WithPerceptionTracking {
-                                        Button { music.jump(to: index) } label: {
-                                            HStack(spacing: 12) {
-                                                MusicArtwork(url: track.artwork, size: 44)
-                                                VStack(alignment: .leading, spacing: 2) {
-                                                    Text(track.title).font(.body.weight(.medium)).lineLimit(1)
-                                                    Text(track.artistLine).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                                        HStack(spacing: 4) {
+                                            Button { music.jump(to: index) } label: {
+                                                HStack(spacing: 12) {
+                                                    MusicArtwork(url: track.artwork, size: 44)
+                                                    VStack(alignment: .leading, spacing: 2) {
+                                                        HStack(spacing: 6) {
+                                                            if index == queue?.index {
+                                                                Image(systemName: "speaker.wave.2.fill").font(.caption)
+                                                            }
+                                                            Text(track.title).font(.body.weight(.medium)).lineLimit(1)
+                                                        }
+                                                        Text(track.artistLine).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                                                    }
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    if let duration = track.duration {
+                                                        Text(MusicTime.text(duration)).font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
+                                                    }
                                                 }
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                if let duration = track.duration {
-                                                    Text(MusicTime.text(duration)).font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
-                                                }
+                                                .padding(.vertical, 6)
+                                                .contentShape(Rectangle())
                                             }
-                                            .padding(.vertical, 6)
-                                            .contentShape(Rectangle())
+                                            .buttonStyle(.plain)
+                                            .accessibilityAddTraits(index == queue?.index ? .isSelected : [])
+                                            Button(role: .destructive) {
+                                                music.removeFromQueue(at: index, expectedTracks: queue?.tracks ?? [])
+                                            } label: {
+                                                Image(systemName: "trash")
+                                                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("从播放列表移除\(track.title)")
+                                            .accessibilityIdentifier("music.queue.remove.\(index)")
                                         }
-                                        .buttonStyle(.plain)
                                     }
                                 }
                             }

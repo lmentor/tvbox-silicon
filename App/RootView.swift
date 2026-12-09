@@ -3,10 +3,12 @@ import Perception
 import TVCore
 
 enum AppSection: String, CaseIterable, Identifiable, Hashable {
-    case home = "Watch Now", discover = "Discover", live = "Live TV", music = "Music", manga = "Manga", search = "Global Search", sites = "Sources", files = "Cloud Files", favorites = "Favorites", history = "Playback History", downloads = "Downloads", settings = "Settings", more = "More"
+    case home = "Watch Now", discover = "Discover", live = "Live TV", music = "Music", manga = "Manga", novels = "Novels", search = "Global Search", sites = "Sources", files = "Cloud Files", favorites = "Favorites", history = "Playback History", downloads = "Downloads", settings = "Settings", more = "More"
     /// Messages from the website (App/Announcements.swift); only the phone lists it, in More.
     case messages = "Messages"
     case python = "Python"
+    case telegram = "TG视频"
+    case following = "追剧"
     /// The local dock's push page owns a stack, just like Music and Search.
     case push = "Push"
     /// Apple TV's sidebar item for the song playing, first while one is loaded; it opens the player.
@@ -19,9 +21,11 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .sites: return "站点"
         case .python: return "python"
         case .history: return "观看"
+        case .following: return "追剧"
         case .favorites: return "收藏"
         case .live: return "直播"
         case .music: return "音乐"
+        case .novels: return "阅读"
         case .push: return "推送"
         case .settings, .more: return "设置"
         default: break
@@ -39,13 +43,16 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .live: "dot.radiowaves.left.and.right"
         case .music: "music.note"
         case .manga: "book.fill"
+        case .novels: "text.book.closed.fill"
         case .sites: "square.grid.2x2.fill"
         case .python: "chevron.left.forwardslash.chevron.right"
+        case .telegram: "paperplane.fill"
         case .push: "paperplane"
         case .files: "folder.fill"
         case .favorites: "heart.fill"
         case .downloads: "arrow.down.circle.fill"
         case .history: "clock.arrow.circlepath"
+        case .following: "calendar.badge.clock"
         case .settings: "slider.horizontal.3"
         case .messages: "megaphone.fill"
         case .more: "ellipsis"
@@ -94,7 +101,7 @@ struct RootView: View {
         // The iPad's sidebar, in the order set in Settings > Edit Tab Bar (#427).
         return PhoneTabs.sidebar(stored: storedTabs, hiding: store.hiddenSections)
         #else
-        let sections = [AppSection.home, .discover, .live, .music, .manga, .search, .sites, .files, .history, .favorites, .downloads, .settings]
+        let sections = [AppSection.home, .discover, .live, .music, .manga, .novels, .search, .sites, .files, .history, .favorites, .downloads, .settings]
             .filter { !store.hiddenSections.contains($0) }
         #if os(tvOS)
         // Where the remote already goes to change section, so the song is one move away from anywhere.
@@ -410,12 +417,25 @@ struct RootView: View {
             EmptyView()
             #endif
         case .manga: MangaView()
+        case .novels: NovelView()
         case .sites: SitesView()
         case .python: SitesView()
+        case .telegram:
+            #if os(iOS)
+            TelegramBrowserView(channelID: store.telegramChannelID)
+            #else
+            EmptyView()
+            #endif
         case .files: CloudFilesView()
         case .favorites: FavoritesView()
         case .downloads: DownloadsView()
         case .history: PlaybackHistoryView()
+        case .following:
+            #if os(iOS)
+            FollowingView()
+            #else
+            EmptyView()
+            #endif
         case .settings:
             #if os(iOS)
             LocalSettingsView()
@@ -556,7 +576,7 @@ private struct MacSidebar: View {
     @Environment(Store.self) private var store
     @Environment(Updates.self) private var updates
     private var groups: [(title: String, items: [AppSection])] {
-        let groups: [(title: String, items: [AppSection])] = [(L10n.text("Browse"), [.home, .discover, .search, .live, .music, .manga, .sites, .files]),
+        let groups: [(title: String, items: [AppSection])] = [(L10n.text("Browse"), [.home, .discover, .search, .live, .music, .manga, .novels, .sites, .files]),
                                                              (L10n.text("Library"), [.history, .favorites, .downloads, .settings])]
         return groups.map { (title: $0.title, items: $0.items.filter { !store.hiddenSections.contains($0) }) }
     }

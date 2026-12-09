@@ -2,7 +2,7 @@ import SwiftUI
 import TVCore
 
 struct LocalCacheSettingsView: View {
-    @AppStorage("local.videoCache.enabled") private var enabled = true
+    @AppStorage("local.videoCache.enabled") private var enabled = false
     @AppStorage("local.videoCache.sizeGB") private var size = 1
     @AppStorage("local.playback.prefetchNext") private var prefetch = true
     @State private var summary: MobileMediaServices.VideoCacheSummary?
@@ -11,7 +11,7 @@ struct LocalCacheSettingsView: View {
     @State private var retrying = false
     var body: some View {
         SettingsPage(title: "视频缓存", symbol: "internaldrive") {
-            SettingsGroup(title: "视频缓存", footer: "缓存容量由当前播放与下一集预加载共用，切换媒体和退出后释放。用户下载单独保留。") {
+            SettingsGroup(title: "视频缓存", footer: "关闭时使用订阅或脚本提供的播放线路和缓存规则。开启后，最近播放的视频与下一集预加载共用所选容量。") {
                 Toggle("开启视频缓存", isOn: $enabled)
                 Picker("缓存容量", selection: $size) { ForEach(1...4, id: \.self) { Text("\($0) GB").tag($0) } }.disabled(!enabled)
                 Toggle("预加载下一集", isOn: $prefetch)
@@ -72,7 +72,11 @@ struct LocalCacheSettingsView: View {
 }
 
 struct LocalAdSettingsView: View {
+    #if os(iOS)
+    @AppStorage("local.hlsAdClean") private var enabled = false
+    #else
     @AppStorage("local.hlsAdClean") private var enabled = true
+    #endif
     var body: some View {
         SettingsPage(title: "去广告", symbol: "shield.lefthalf.filled") {
             SettingsGroup(footer: "对可识别的 M3U8 广告片段进行清理。分离音视频的流保留同步；遇到异常可关闭后重试。") {

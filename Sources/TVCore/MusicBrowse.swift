@@ -136,6 +136,20 @@ public enum MusicBrowse {
         await operation.value
     }
 
+    /// Stop before a backup swaps source files; no request starts until a page asks again.
+    public func prepareForBackupRestore() async {
+        let task = loadTask
+        for index in sources.indices { sourceRevisions[index, default: 0] &+= 1 }
+        task?.cancel()
+        await task?.value
+        loadTask = nil; loading = false
+    }
+
+    public func resetAfterBackup() {
+        answers.removeAll(); sections = []; retrySources = Set(sources.indices)
+        loadedAt = nil; incomplete = false
+    }
+
     /// Fetches `platform`'s shelves again, the others staying: after music extensions were added or turned off.
     public func reload(_ platform: MusicPlatform) async {
         for index in sources.indices where sources[index].platform == platform {

@@ -20,6 +20,9 @@ import TVCore
     var active = true
     var nativeAction: @MainActor (String, [String: Any]) async throws -> Any
     private let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    // Some imported HTML players recognize the native media gateway by this path component.
+    private var resourcePath: String { "/" + token + "/webResource" }
+    private var resourceBase: String { "yingxia-home://resource" + resourcePath }
     private let origin: String
     private var localDocumentURL: URL?
     private weak var web: WKWebView?
@@ -63,7 +66,7 @@ import TVCore
         })
         let config: [String: Any] = ["sourceID": source.id, "origin": origin, "token": token,
             "localFile": source.isFile, "documentURL": localDocumentURL?.absoluteString ?? "",
-            "cache": localSnapshot, "resourceBase": "yingxia-home://resource/" + token]
+            "cache": localSnapshot, "resourceBase": resourceBase]
         let literal = String(decoding: try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]), as: UTF8.self)
         let script = "window.__yingxiaHTMLHome=" + literal + ";\n" + sdk
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "localHTMLHome")
@@ -147,7 +150,7 @@ import TVCore
         guard html.contains("async function resolveForPlay(item, d, lineIdx, quiet)"), html.contains("var ADAPTERS = {"),
               let position = html.range(of: marker), html.components(separatedBy: marker).count == 2,
               html.components(separatedBy: boot).count == 2 else {
-            throw LocalHTMLHomeError("HTML 来源的解析脚本已改变，无法自动恢复观看记录")
+            throw LocalHTMLHomeError("测试 HTML 来源的解析脚本已改变，无法自动恢复观看记录")
         }
         var result = html
         result.insert(contentsOf: aggregationHistoryScript + "\n", at: position.lowerBound)
@@ -155,7 +158,7 @@ import TVCore
             with: "  if (!window.__yingxiaHTMLHistoryOnly) { if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot(); }")
         return result
     }
-    /// This aggregation source exposes a resolver only after play(), where
+    /// The requested 测试 source exposes a resolver only after play(), where
     /// it captures a signed URL. Reuse its real detail/stream/HLS implementation
     /// in an isolated document so cold and inactive resume always refetch it.
     static let aggregationHistoryScript = #"""
@@ -168,7 +171,7 @@ import TVCore
           var adapter = ADAPTERS[id];
           return new URL(adapter.siteDefault || adapter.site).hostname === page.hostname && adapter.isVideoUrl(original);
         });
-        if (found.length !== 1) throw new Error('旧观看记录无法确认 HTML 来源中的原站点');
+        if (found.length !== 1) throw new Error('旧观看记录无法确认测试来源中的原站点');
         key = found[0];
       }
       var adapter = Object.assign({}, ADAPTERS[key]);
@@ -228,7 +231,7 @@ import TVCore
                         do {
                             let value = try result.get()
                             guard let fields = value as? [String: Any] else { throw LocalHTMLHomeError("HTML 来源没有返回有效的播放结果") }
-                            let normalized = try LocalHTMLHomeMedia.unwrap(fields, resourceBase: "yingxia-home://resource/" + token)
+                            let normalized = try LocalHTMLHomeMedia.unwrap(fields, resourceBase: resourceBase)
                             finishHistory(id, result: .success(normalized))
                         } catch {
                             let native = error as NSError
@@ -346,7 +349,7 @@ import TVCore
             let task = Task { @MainActor [weak self] in
                 guard let self, active, ownsCurrentDocument else { throw CancellationError() }
                 try Task.checkCancellation()
-                let normalized = try LocalHTMLHomeMedia.unwrap(payload, resourceBase: "yingxia-home://resource/" + token)
+                let normalized = try LocalHTMLHomeMedia.unwrap(payload, resourceBase: resourceBase)
                 return LocalHTMLActionResult(value: try await nativeAction(method, normalized))
             }
             nativeTasks[id] = task
@@ -479,7 +482,7 @@ import TVCore
     func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
         let id = ObjectIdentifier(urlSchemeTask)
         guard ownsCurrentDocument, webView === web, resources.count < 48,
-              let url = urlSchemeTask.request.url, url.host == "resource", url.path == "/" + token,
+              let url = urlSchemeTask.request.url, url.host == "resource", url.path == resourcePath,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             urlSchemeTask.didFailWithError(LocalHTMLHomeError("首页资源凭证无效。")); return
         }
@@ -558,7 +561,7 @@ import TVCore
             guard !closed else { throw CancellationError() }
             let (data, response) = loaded
             guard (200..<300).contains(response.statusCode), let html = String(data: data, encoding: .utf8) else {
-                throw LocalHTMLHomeError("HTML 来源加载失败（HTTP \(response.statusCode)）")
+                throw LocalHTMLHomeError("测试 HTML 来源加载失败（HTTP \(response.statusCode)）")
             }
             preparedHTML = try LocalHTMLHomeBridge.prepareHistoryDocument(html, source: source)
             preparedBaseURL = entry

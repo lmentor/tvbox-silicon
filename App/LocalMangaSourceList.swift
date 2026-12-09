@@ -16,18 +16,23 @@ struct LocalMangaSourceList: View {
     let pick: (String) -> Void
 
     private var revision: String { store.repositories.map(\.absoluteString).joined(separator: "\n") + "|\(refresh)" }
-    private var entries: [MangaRepositoryEntry] {
-        let filter = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return store.listedSources.filter {
-            let visible = $0.key.flatMap { key in store.sources.first { $0.key == key } }.map {
-                !appStore.hiddenSources.contains(LocalSearchManga.site($0), origin: LocalSearchManga.origin)
-            } ?? true
-            return visible && (filter.isEmpty || $0.name.localizedStandardContains(filter) || ($0.key?.localizedStandardContains(filter) ?? false))
-        }
-    }
 
     var body: some View {
         WithPerceptionTracking {
+            // One snapshot per render avoids scanning all installed scripts for
+            // every entry, selection check and row. Keep the old first match if
+            // a restored library temporarily contains duplicate source keys.
+            let installedByKey = Dictionary(store.sources.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+            let hidden = appStore.hiddenSources
+            let filter = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let entries = store.listedSources.filter { entry in
+                let visible = entry.key.flatMap { installedByKey[$0] }.map {
+                    !hidden.contains(LocalSearchManga.site($0), origin: LocalSearchManga.origin)
+                } ?? true
+                return visible && (filter.isEmpty || entry.name.localizedStandardContains(filter) || (entry.key?.localizedStandardContains(filter) ?? false))
+            }
+            let currentKey = store.currentSource?.key
+            let selectedEntryID: String? = query.isEmpty ? currentKey.flatMap { key in entries.first { $0.key == key }?.id } : nil
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -36,21 +41,26 @@ struct LocalMangaSourceList: View {
                     if !query.isEmpty {
                         Button { query = "" } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 44, height: 44)
-                        }.buttonStyle(.plain).accessibilityLabel("清除漫画站点搜索")
+                        }.localSourceButton().accessibilityLabel("清除漫画站点搜索")
                     }
                 }.padding(.leading, 12).frame(minHeight: 44).localGlassInputSurface()
                     .padding(.horizontal, 16).padding(.bottom, 10)
-                ScrollView {
+                LocalHomeSourceScrollView(target: selectedEntryID) {
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                         ForEach(entries) { entry in
-                            WithPerceptionTracking { source(entry) }
+                            WithPerceptionTracking {
+                                source(entry, installed: entry.key.flatMap { installedByKey[$0] },
+                                       chosen: selected && entry.key == currentKey)
+                            }.id(entry.id)
                         }
-                    }.padding(.horizontal, 16)
+                    }.homeSourceScrollTargets().padding(.horizontal, 16)
                     if loading { ProgressView().padding(16) }
                     if let failure {
                         VStack(spacing: 10) {
                             Text(failure).font(.footnote).foregroundStyle(.secondary)
-                            Button("重新加载订阅") { refresh += 1 }
+                            Button { refresh += 1 } label: {
+                                Text("重新加载订阅").padding(.horizontal, 16).frame(minHeight: 44)
+                            }.localSourceButton()
                         }.padding(16)
                     } else if entries.isEmpty && !loading {
                         Text(query.isEmpty ? "暂无漫画站点，请在漫画设置中更新订阅。" : "没有匹配的漫画站点")
@@ -64,9 +74,7 @@ struct LocalMangaSourceList: View {
         }
     }
 
-    private func source(_ entry: MangaRepositoryEntry) -> some View {
-        let installed = store.sources.first { $0.key == entry.key }
-        let chosen = selected && entry.key == store.currentSource?.key
+    private func source(_ entry: MangaRepositoryEntry, installed: MangaInstalledSource?, chosen: Bool) -> some View {
         return Button { if let installed { pick(installed.key) } } label: {
             HStack(spacing: 9) {
                 MonogramIcon(seed: entry.name, label: SourceLabel(entry.name), size: 34, systemImage: "book.closed")
@@ -79,14 +87,14 @@ struct LocalMangaSourceList: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 if chosen { Image(systemName: "checkmark.circle.fill").foregroundStyle(Brand.accent) }
             }.padding(10).frame(maxWidth: .infinity, minHeight: 76, alignment: .leading)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-        }.tileButton().disabled(installed == nil)
+        }.localSourceButton(selected: chosen).disabled(installed == nil)
             .accessibilityIdentifier("home.source.manga." + entry.id)
             .accessibilityAddTraits(chosen ? .isSelected : [])
     }
 
     private func loadLists() async {
+        guard !Task.isCancelled else { return }
         let id = UUID()
         loadID = id
         loading = true; failure = nil
@@ -96,6 +104,7 @@ struct LocalMangaSourceList: View {
                 if refresh == 0, !(store.repositoryEntries[repository.absoluteString] ?? []).isEmpty {
                     try await store.prepareRepository(repository)
                 } else { try await store.refreshRepository(repository) }
+                guard !Task.isCancelled, loadID == id else { return }
                 if store.repositoryErrors[repository.absoluteString]?.isEmpty == false {
                     failure = "部分漫画站点暂时无法准备，可重新加载订阅重试。"
                 }

@@ -124,7 +124,7 @@ struct LocalDanmakuCatalogPanel: View {
             TextField("筛选弹幕集数", text: $episodeQuery)
                 #if os(iOS)
                 .keyboardType(.namePhonePad)
-                .submitLabel(.done)
+                .submitLabel(.done).onSubmit(dismissAppKeyboard)
                 #endif
                 .textFieldStyle(LocalGlassTextFieldStyle())
             episodePages
@@ -203,9 +203,12 @@ struct LocalDanmakuCatalogPanel: View {
     private func search() {
         let selected = enabledSources
         guard !selected.isEmpty else { status = "请先启用弹幕来源"; return }
-        chosen = nil; episodes = []
         let query = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return }
+        guard !busy, !query.isEmpty else { return }
+        #if os(iOS)
+        dismissAppKeyboard()
+        #endif
+        chosen = nil; episodes = []
         run {
             let catalog = NativeDanmakuCatalog(context: model.context)
             let answers = await withTaskGroup(of: (Int, [NativeDanmakuCatalogResult], String?).self) { group in
@@ -232,6 +235,9 @@ struct LocalDanmakuCatalogPanel: View {
         }
     }
     private func load(_ episode: NativeDanmakuCatalogEpisode, result: NativeDanmakuCatalogResult) {
+        #if os(iOS)
+        dismissAppKeyboard()
+        #endif
         enhancements.selectTrack { [enhancements] in
             try await enhancements.prepareCatalog(episode, result: result)
             try Task.checkCancellation()

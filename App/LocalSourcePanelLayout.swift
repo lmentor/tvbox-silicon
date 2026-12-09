@@ -3,7 +3,9 @@ import CoreGraphics
 
 /// The keyboard changes the list's height, never the top of the source controls.
 enum LocalSourcePanelLayout {
-    static func compactControls(height: CGFloat) -> Bool { height < 200 }
+    // Title/close, segmented control, subscription tools and search now need
+    // about 218pt. Collapse the optional header before it starves the list.
+    static func compactControls(height: CGFloat) -> Bool { height < 280 }
 
     static func frame(viewport: CGSize, keyboardOverlap: CGFloat, maximumWidth: CGFloat,
                       maximumHeight: CGFloat) -> CGRect {

@@ -1,5 +1,5 @@
 // Python sources on iOS and tvOS: one CPython inside the app runs Runtime/PythonHost/host.py, the same
-// host the Mac starts as a separate process. The app does not link Python:
+// host the Mac starts as a separate process (Docs/python-runtime-plan.md). The app does not link Python:
 // it opens the Python.framework that Scripts/embed-apple-python.sh adds to the bundle, so a build without
 // it still runs and simply offers no Python sources (EmbeddedPythonHost.available).
 #include <dispatch/dispatch.h>
@@ -109,7 +109,7 @@ static void start(void *context) {
     if (!load(resources)) return;
     // Python ignores these itself only when it installs signal handlers, which an app's Python must not.
     // Otherwise a write to a closed socket (the player leaving the media proxy, a server hanging up)
-    // kills the app instead of raising BrokenPipeError.
+    // kills the app instead of raising BrokenPipeError. AppleRuntime.m does the same for the JVM.
     signal(SIGPIPE, SIG_IGN); signal(SIGXFSZ, SIG_IGN);
     PyInitConfig *config = py.InitConfig_Create();
     if (!config) { snprintf(failure, sizeof failure, "The Python runtime could not allocate its configuration."); return; }

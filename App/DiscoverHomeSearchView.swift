@@ -35,6 +35,11 @@ struct DiscoverHomeSearchView: View {
                 operation?.cancel(); model.cancel(); model = DiscoverHomeSearchModel()
                 if !keyword.isEmpty { submit(keyword) }
             }
+            .onReceive(NotificationCenter.default.publisher(for: LocalBackupReload.changed)) { note in
+                guard LocalBackupReload.includes(note, [.globalSearch, .tmdb]) else { return }
+                operation?.cancel(); operation = nil; model.cancel()
+                query = ""; model = DiscoverHomeSearchModel()
+            }
         }
     }
 
@@ -96,7 +101,6 @@ struct DiscoverHomeSearchView: View {
 
     private var suggestions: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("搜索联想").font(.headline)
             if model.suggesting { ProgressView("正在查找相关片名…") }
             ForEach(model.suggestions, id: \.self) { title in
                 Button { submit(title) } label: {

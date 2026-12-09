@@ -54,20 +54,11 @@ struct SitesView: View {
                 #if os(iOS)
                 if panelKind != nil {
                     panelSearch
-                }
+                    homeSourceList
+                } else { browserContent }
+                #else
+                browserContent
                 #endif
-                Group {
-                    if let config = store.subscription {
-                        sourceList(config)
-                    } else {
-                        ScrollView {
-                            VStack(spacing: 16) {
-                                builtinHomeButton.padding(.horizontal, 16)
-                                AppContentUnavailableView(L10n.text("No Sources Yet"), systemImage: "square.grid.2x2", description: Text(L10n.text("Add a TVBox subscription in Settings.")))
-                            }
-                        }
-                    }
-                }
             }
             .screenBackdrop()
             .modifier(SitesSearch(query: $query, embedded: panelKind != nil))
@@ -93,7 +84,49 @@ struct SitesView: View {
         }
     }
 
+    @ViewBuilder private var browserContent: some View {
+        if let config = store.subscription {
+            sourceList(config)
+        } else {
+            ScrollView {
+                VStack(spacing: 16) {
+                    builtinHomeButton.padding(.horizontal, 16)
+                    noSources
+                }
+            }
+        }
+    }
+
+    private var noSources: some View {
+        AppContentUnavailableView(L10n.text("No Sources Yet"), systemImage: "square.grid.2x2", description: Text(L10n.text("Add a TVBox subscription in Settings.")))
+    }
+
     #if os(iOS)
+    private var homeSourceList: some View {
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        let sites = terms.isEmpty ? pickable : pickable.filter { site in terms.allSatisfy { site.name.localizedCaseInsensitiveContains($0) } }
+        let selected = homeSelected ? nil : picked
+        let target = terms.isEmpty ? selected.flatMap { key in sites.first { $0.key == key }?.key } : nil
+        let missingSubscription = store.subscription == nil
+        return LocalHomeSourceScrollView(target: target) {
+            VStack(spacing: Layout.cardSpacing) {
+                builtinHomeButton
+                LazyVGrid(columns: sourceColumns, spacing: Layout.cardSpacing) {
+                    ForEach(sites) { site in
+                        let chosen = site.key == selected
+                        Button { pick?(site); dismiss() } label: { sourceTile(site, chosen: chosen) }
+                            .localSourceButton(selected: chosen)
+                            .accessibilityAddTraits(chosen ? .isSelected : [])
+                            .accessibilityIdentifier("source." + site.key)
+                            .id(site.key)
+                    }
+                }.homeSourceScrollTargets()
+                if missingSubscription { noSources }
+            }.pageContainer()
+        }
+        .accessibilityIdentifier("source.panel.scroll")
+    }
+
     private var panelSearch: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -104,7 +137,7 @@ struct SitesView: View {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                         .frame(width: 44, height: 44).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel("清除来源搜索")
+                }.localSourceButton().accessibilityLabel("清除来源搜索")
             }
         }
         .padding(.leading, 12).frame(minHeight: 44)
@@ -115,27 +148,13 @@ struct SitesView: View {
 
 
     private func sourceList(_ config: Subscription) -> some View {
-        // A dock panel is already supplied its visible, ordered category. Building
-        // all subscription/hidden groups here duplicated that work and then
-        // immediately flattened it back into a single grid.
-        let groups = panelKind == nil ? visibleSourceGroups.filtered(by: query).limited(to: pick == nil ? nil : Set(pickable.map(\.key))) : []
-        let sites = panelKind == nil ? store.orderedSites(config) : pickable
-        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
-        let panelSites = terms.isEmpty ? sites : sites.filter { site in terms.allSatisfy { site.name.localizedCaseInsensitiveContains($0) } }
+        let groups = visibleSourceGroups.filtered(by: query).limited(to: pick == nil ? nil : Set(pickable.map(\.key)))
+        let sites = store.orderedSites(config)
         return ScrollViewReader { proxy in
             WithPerceptionTracking {
                 ScrollView {
                     WithPerceptionTracking {
-                        Group {
-                            if panelKind != nil {
-                                VStack(spacing: Layout.cardSpacing) {
-                                    builtinHomeButton
-                                    sourcePickerGrid(panelSites, config: config)
-                                }
-                            } else {
-                                sourceGroups(groups, sites: sites, config: config)
-                            }
-                        }.pageContainer()
+                        sourceGroups(groups, sites: sites, config: config).pageContainer()
                             #if os(iOS)
                             .background {
                                 if pick != nil {
@@ -228,10 +247,9 @@ struct SitesView: View {
                 .overlay(alignment: .trailing) {
                     if homeSelected { Image(systemName: "checkmark.circle.fill").foregroundStyle(Brand.accent).padding(.trailing, 14) }
                 }
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 15))
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain).accessibilityIdentifier("home.source.builtin")
+            .localSourceButton(selected: homeSelected).accessibilityIdentifier("home.source.builtin")
             .accessibilityAddTraits(homeSelected ? .isSelected : [])
         }
     }
@@ -241,16 +259,6 @@ struct SitesView: View {
             WithPerceptionTracking {
                 ForEach(group.sites) { site in
                     WithPerceptionTracking { sourceCard(site, dimmed: group.kind == .hidden, sites: sites, config: config) }
-                }
-            }
-        }
-    }
-
-    private func sourcePickerGrid(_ sites: [Site], config: Subscription) -> some View {
-        LazyVGrid(columns: sourceColumns, spacing: Layout.cardSpacing) {
-            ForEach(sites) { site in
-                WithPerceptionTracking {
-                    sourceCard(site, dimmed: false, sites: sites, config: config)
                 }
             }
         }
@@ -283,7 +291,8 @@ struct SitesView: View {
                     #endif
                 }
                 pick(site); dismiss()
-            } label: { sourceTile(site, chosen: site.key == (picked ?? UserDefaults.standard.string(forKey: panelKey + ".chosen"))) }.tileButton()
+            } label: { sourceTile(site, chosen: site.key == (picked ?? UserDefaults.standard.string(forKey: panelKey + ".chosen"))) }
+                .localSourceButton(selected: site.key == (picked ?? UserDefaults.standard.string(forKey: panelKey + ".chosen")))
                 .accessibilityAddTraits(site.key == picked ? .isSelected : [])
                 .accessibilityIdentifier("source." + site.key)
                 .focused($focusedSite, equals: site.key).id(site.key)
@@ -1438,7 +1447,10 @@ struct SiteView: View {
                     }))
                         .font(.subheadline).submitLabel(.search)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
-                        .onSubmit { startRequest { await search() } }
+                        .onSubmit {
+                            dismissAppKeyboard()
+                            startRequest { await search() }
+                        }
                         .accessibilityIdentifier("site.search")
                     if !query.isEmpty {
                         Button {
@@ -2423,12 +2435,15 @@ struct VideoDetailView: View {
     /// A push source already resolved this detail, including provider file IDs and lines.
     var preloaded: Video? = nil
     var metadataHint: MediaMetadataHint? = nil
+    /// The confirmed work identity when opened directly from Following.
+    var followedItem: TMDBCatalog.Item? = nil
     #if os(iOS)
     @Environment(\.isLocalPageActive) private var localPageActive
     @Environment(\.localDockInset) private var localDockInset
     /// The source's config center, open in the app (`ConfigCenterView`).
     @State private var showsConfigCenter = false
     @State private var quickSearch = LocalQuickSearchModel()
+    @State private var searchingFollowed = false
     #endif
     @State private var requestTask: Task<Void, Never>?
     @State private var detail: Video?
@@ -2461,6 +2476,8 @@ struct VideoDetailView: View {
     @State private var showingDetailOverview = false
     @State private var showingDetailCalendar = false
     @State private var detailSectionsPresented = false
+    @State private var historyDisplay = LocalDetailHistoryDisplay()
+    @State private var sourceMetadataCache = LocalCatalogSourceMetadata.Cache()
     #endif
     /// TMDB's backdrop once its picture has loaded. The source's cover stays until then, and when it never does
     /// (image.tmdb.org is blocked on some networks, #237).
@@ -2530,7 +2547,8 @@ struct VideoDetailView: View {
             #if os(iOS)
             .navigationTitle("").navigationBarTitleDisplayMode(.inline)
             .modifier(LocalDetailNavigation())
-            .modifier(LocalQuickSearchLifecycle(model: quickSearch, query: video.name, enabled: client.site.isIndexSource))
+            .modifier(LocalQuickSearchLifecycle(model: quickSearch, query: followedItem?.name ?? video.name,
+                                                enabled: client.site.isIndexSource || searchingFollowed))
             #else
             .screenTitle(video.name)
             #endif
@@ -2731,8 +2749,7 @@ struct VideoDetailView: View {
                 return (labels, EpisodeFileInfo.details(episodes, labels: labels))
             }.value
             detail = value
-            // Start on the line watched last (#362), else on one that can play: not one from a drive the viewer has no
-            // way to sign in to.
+            // Restore the viewer's last line when the subscription still offers it.
             if selectedFlag == nil { selectedFlag = watchedFlag ?? CloudDrive.preferredFlag(flags) }
             #if os(tvOS)
             Task { try? await Task.sleep(for: .milliseconds(100)); playFocused = true }
@@ -2972,7 +2989,7 @@ struct VideoDetailView: View {
             // The episode watched last, or the next one once it is finished, so Play continues the video instead of
             // starting the line again (#593).
             let selection = DetailPlaybackSelection(episodes: detail.episodes, activeFlag: activeFlag,
-                                                    selectedEpisode: selectedEpisode, history: watchHistories)
+                                                    selectedEpisode: selectedEpisode, history: displayedWatchHistories)
             if let first = selection.episode {
                 #if os(iOS)
                 VStack(alignment: .leading, spacing: 10) {
@@ -2980,7 +2997,6 @@ struct VideoDetailView: View {
                         selectedEpisode = first
                         startRequest { await play(first, mode: mode) }
                     }
-                    HStack(spacing: 10) { videoFavoriteButton; downloadButton(iconOnly: true) }
                 }
                 #else
                 let continues = first == watchHistory?.continuation(in: activeEpisodes)
@@ -3055,6 +3071,7 @@ struct VideoDetailView: View {
             Group {
                 #if os(iOS)
                 Label(saved ? "已收藏" : "收藏", systemImage: saved ? "heart.fill" : "heart")
+                    .labelStyle(.iconOnly)
                     .foregroundStyle(saved ? Brand.rose : Color.primary)
                 #else
                 if saved {
@@ -3131,7 +3148,9 @@ struct VideoDetailView: View {
     }
     #if os(iOS)
     private var mobileDetailArtwork: [URL] { LocalCatalogDetailArtwork.images(video: currentVideo(), details: tmdb.details) }
-    private var mobileSourceMetadata: LocalCatalogSourceMetadata { LocalCatalogSourceMetadata(currentVideo()) }
+    private var mobileSourceMetadata: LocalCatalogSourceMetadata {
+        sourceMetadataCache.metadata(for: detail ?? video, listingCategory: video.category)
+    }
     private var mobileDetailDark: Bool { detailArtworkPaint?.isDark ?? true }
     private var mobileDetailOverview: String {
         let tmdbText = tmdb.details?.overview.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -3157,9 +3176,10 @@ struct VideoDetailView: View {
                         WithPerceptionTracking {
                             VStack(alignment: .leading, spacing: 24) {
                                 header
-                                if client.site.isIndexSource {
-                                    LocalQuickSearchView(model: quickSearch, query: video.name, metadata: tmdb.details,
-                                                         metadataNumbering: tmdb.numbering, metadataOffset: tmdb.offset)
+                                if client.site.isIndexSource || searchingFollowed {
+                                    LocalQuickSearchView(model: quickSearch, query: followedItem?.name ?? video.name, metadata: tmdb.details,
+                                                         metadataNumbering: tmdb.numbering, metadataOffset: tmdb.offset,
+                                                         followItem: mobileFollowItem, showsFollowControl: false)
                                     if detail != nil { tmdbExtras }
                                 } else if detail != nil {
                                     episodePanel
@@ -3203,8 +3223,41 @@ struct VideoDetailView: View {
                     LocalCatalogSynopsisButton(overview: mobileDetailOverview) { showingDetailOverview = true }
                 }
                 if !client.site.isIndexSource { playControl }
+                mobileDetailActions
                 playbackBanner
                 if tmdb.phase == .ambiguous { tmdbStatus }
+            }
+        }
+    }
+    private var mobileFollowItem: TMDBCatalog.Item? {
+        if let details = tmdb.details, details.mediaType == .tv { return mobileCatalogItem(details) }
+        return followedItem
+    }
+    private var mobileFollowSource: FavoriteVideo? {
+        if client.site.isIndexSource || searchingFollowed {
+            guard let selected = quickSearch.selected, let detail = quickSearch.detail,
+                  let config = store.subscription ?? TelegramSource.searchCatalog else { return nil }
+            return FavoriteVideo(origin: config.origin, site: selected.site, video: detail)
+        }
+        return FavoriteVideo(origin: client.origin, site: client.site, video: currentVideo())
+    }
+    private var mobileDetailActions: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                if let item = mobileFollowItem {
+                    FollowShowControls(item: item, details: tmdb.details, source: mobileFollowSource)
+                }
+                if followedItem != nil {
+                    Button { searchingFollowed.toggle() } label: {
+                        Label(searchingFollowed ? "返回原站点" : "快速搜索", systemImage: searchingFollowed ? "arrow.uturn.backward" : "bolt.fill")
+                            .labelStyle(.iconOnly)
+                            .font(.headline).lineLimit(1).fixedSize()
+                    }.controlButton().controlSize(.large)
+                        .accessibilityLabel(searchingFollowed ? "返回原站点" : "快速搜索")
+                        .accessibilityIdentifier("following.quickSearch")
+                }
+                videoFavoriteButton
+                if detail?.episodes.isEmpty == false { downloadButton(iconOnly: true) }
             }
         }
     }
@@ -3311,7 +3364,9 @@ struct VideoDetailView: View {
                 Text("线路").font(.headline)
                 mobileFlagPicker
             }
-            LocalCatalogEpisodePanel(input: input, owner: video.id + "|" + activeFlag, loading: loadingEpisode != nil) {
+            LocalCatalogEpisodePanel(input: input, owner: video.id + "|" + activeFlag,
+                                     watchedEpisodeID: displayedWatchHistories.lazy.compactMap { $0.context.episode(in: items)?.id }.first,
+                                     loading: loadingEpisode != nil) {
                 if tmdb.phase == .looking {
                     ProgressView().controlSize(.mini)
                     Text("正在获取剧集资料…").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
@@ -3615,13 +3670,24 @@ struct VideoDetailView: View {
         }
     }
 
+    #if os(iOS)
+    private var playerCoversDetail: Bool {
+        store.playing != nil && !PictureInPicture.shared.hidesPlayer
+    }
+    #endif
+    private var displayedWatchHistories: [PlaybackHistoryEntry] {
+        #if os(iOS)
+        historyDisplay.entries(visible: localPageActive && !playerCoversDetail) { watchHistories }
+        #else
+        watchHistories
+        #endif
+    }
+
     /// Where the viewer stopped last time, for Continue.
     private var watchHistories: [PlaybackHistoryEntry] {
         let origin = client.site.origin(or: client.origin)
         let identifiers = Set([video.id, detail?.id].compactMap { $0 })
-        var entries = store.visibleHistory.filter {
-            $0.context.matchesVideo(origin: origin, sourceKey: client.site.sourceKey, videoIDs: identifiers)
-        }
+        var entries = store.watchHistories(origin: origin, sourceKey: client.site.sourceKey, videoIDs: identifiers)
         if let resume, store.historyClient(resume) != nil,
            resume.context.matchesVideo(origin: origin, sourceKey: client.site.sourceKey, videoIDs: identifiers),
            !entries.contains(where: { $0.id == resume.id }) { entries.append(resume) }
@@ -3689,6 +3755,10 @@ enum CloudDrive {
     /// The first line that can play now: not from a drive without a sign-in, nor one without the app's sign-in.
     /// Those lines still play when chosen: their plugin asks for the account with its own code.
     static func preferredFlag(_ flags: [String]) -> String? {
+        #if os(iOS)
+        // Subscriptions manage their own drive sign-ins and specify the line order.
+        return flags.first
+        #else
         let accounts = (try? CloudDriveAccounts.load()) ?? CloudDriveAccounts()
         return flags.first { flag in
             if withoutSignIn(flag) { return false }
@@ -3696,6 +3766,7 @@ enum CloudDrive {
             let cookie = drive == .quark ? accounts.quarkCookie : accounts.ucCookie
             return !cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
+        #endif
     }
 }
 

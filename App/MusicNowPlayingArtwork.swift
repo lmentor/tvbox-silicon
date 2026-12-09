@@ -63,7 +63,7 @@ final class MusicNowPlayingArtworkController: UIViewController {
     }
 }
 
-final class MusicNowPlayingArtworkView: UIView {
+final class MusicNowPlayingArtworkView: UIView, UIGestureRecognizerDelegate {
     let content = UIView()
     let record = UIView()
     private let artwork = UIView()
@@ -81,6 +81,8 @@ final class MusicNowPlayingArtworkView: UIView {
     private var dragging = false
     private var dismissed = false
     private var lastBounds = CGRect.zero
+    private var returnAnimator: UIViewPropertyAnimator?
+    private var dragOrigin: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -105,12 +107,13 @@ final class MusicNowPlayingArtworkView: UIView {
         accessibilityElements = [dismissButton, record]
         pan.maximumNumberOfTouches = 1
         pan.cancelsTouchesInView = true
+        pan.delegate = self
         addGestureRecognizer(pan)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func configure(size: CGFloat, short: Bool, trackID: String, playing: Bool, active: Bool, reduceMotion: Bool) {
-        if self.size != size || self.short != short || !active { cancelInteraction() }
+        if self.size != size || self.short != short || self.reduceMotion != reduceMotion || !active { cancelInteraction() }
         self.size = size; self.short = short; self.trackID = trackID
         self.playing = playing; self.active = active; self.reduceMotion = reduceMotion
         record.accessibilityValue = playing ? "正在播放" : "已暂停"
@@ -137,8 +140,10 @@ final class MusicNowPlayingArtworkView: UIView {
     func setVisible(_ value: Bool) {
         guard visible != value else { return }
         visible = value
-        if value { dismissed = false }
-        else { cancelInteraction() }
+        if value { dismissed = false; cancelInteraction() }
+        // A committed exit belongs to fullScreenCover. Preserve the last finger
+        // position during its transition instead of jumping back before leaving.
+        else if !dismissed { cancelInteraction() }
         dismissButton.isEnabled = visible && active && !dismissed
         updateRotation()
     }
@@ -151,7 +156,9 @@ final class MusicNowPlayingArtworkView: UIView {
         guard visible, active, !dismissed, let window else { cancelInteraction(); return }
         switch recognizer.state {
         case .began:
-            content.layer.removeAllAnimations()
+            capturePresentation()
+            let displayed = content.transform.ty
+            dragOrigin = displayed < 0 ? CGFloat(LocalCardMotion.unresisted(Double(displayed), dimension: 60)) : displayed
             dragging = true
             dismissButton.cancelTracking(with: nil)
             dismissButton.isEnabled = false
@@ -163,31 +170,61 @@ final class MusicNowPlayingArtworkView: UIView {
             guard dragging else { return }
             let translation = recognizer.translation(in: window)
             let velocity = recognizer.velocity(in: window)
-            let predictedY = translation.y + max(0, velocity.y) * 0.2
-            let shouldDismiss = MusicNowPlayingDismissal.shouldDismiss(x: Double(translation.x), y: Double(translation.y),
+            move(translation)
+            let position = content.transform.ty
+            let predictedY = position + max(0, velocity.y) * 0.2
+            let shouldDismiss = MusicNowPlayingDismissal.shouldDismiss(x: Double(translation.x), y: Double(position),
                                                                        predictedY: Double(predictedY))
-            finishInteraction(animated: !shouldDismiss)
-            if shouldDismiss { requestDismiss() }
+            if shouldDismiss {
+                dragging = false
+                requestDismiss()
+            } else {
+                finishInteraction(velocity: velocity.y)
+            }
         case .cancelled, .failed:
-            finishInteraction(animated: true)
+            guard dragging else { return }
+            finishInteraction(velocity: 0)
         default: break
         }
     }
     private func move(_ translation: CGPoint) {
-        let follows = translation.y > abs(translation.x) * 1.3
-        content.transform = CGAffineTransform(translationX: 0, y: follows ? max(0, translation.y) * 0.2 : 0)
+        let proposed = dragOrigin + translation.y
+        let y = proposed >= 0 ? proposed : CGFloat(LocalCardMotion.rubberband(Double(proposed), dimension: 60))
+        // The pan locks its axis at the start. Every subsequent sample tracks
+        // the finger directly, including a reversal; no SwiftUI state is written.
+        content.transform = CGAffineTransform(translationX: 0, y: y)
     }
-    private func finishInteraction(animated: Bool) {
+    private func finishInteraction(velocity: CGFloat) {
         dragging = false
+        dragOrigin = 0
         dismissButton.isEnabled = visible && active && !dismissed
-        if animated && !reduceMotion {
-            UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]) {
-                self.content.transform = .identity
-            }
-        } else { content.transform = .identity }
+        if reduceMotion { content.transform = .identity; return }
+        let relative = LocalCardMotion.relativeVelocity(Double(velocity), remaining: Double(-content.transform.ty))
+        let frequency = 2 * Double.pi / 0.3
+        let spring = UISpringTimingParameters(mass: 1, stiffness: frequency * frequency,
+            damping: 2 * frequency, initialVelocity: CGVector(dx: 0, dy: relative))
+        let animator = UIViewPropertyAnimator(duration: 0.3, timingParameters: spring)
+        animator.addAnimations { [weak self] in self?.content.transform = .identity }
+        returnAnimator = animator
+        animator.startAnimation()
+    }
+    private func capturePresentation() {
+        let visible = content.layer.presentation()?.affineTransform() ?? content.transform
+        returnAnimator?.stopAnimation(true)
+        returnAnimator = nil
+        content.layer.removeAllAnimations()
+        content.transform = visible
+    }
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard visible, active, !dismissed, let window else { return false }
+        let velocity = pan.velocity(in: window)
+        return abs(velocity.y) > abs(velocity.x) * 1.3
     }
     private func cancelInteraction() {
         dragging = false
+        dragOrigin = 0
+        returnAnimator?.stopAnimation(true)
+        returnAnimator = nil
         dismissButton.cancelTracking(with: nil)
         content.layer.removeAllAnimations()
         content.transform = .identity

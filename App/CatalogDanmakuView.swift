@@ -246,10 +246,18 @@ struct CatalogDanmakuSettingsView: View {
                                 HStack {
                                     Text(L10n.text("Opacity"))
                                     Slider(value: $model.opacity, in: 0.2...1)
+                                        .accessibilityLabel(L10n.text("Opacity"))
+                                        .accessibilityValue(model.opacity.formatted(.percent.precision(.fractionLength(0))))
+                                    Text(model.opacity.formatted(.percent.precision(.fractionLength(0))))
+                                        .monospacedDigit().foregroundStyle(.secondary).fixedSize()
                                 }
                                 HStack {
                                     Text(L10n.text("Text Size"))
                                     Slider(value: $model.fontSize, in: 16...36, step: 2)
+                                        .accessibilityLabel(L10n.text("Text Size"))
+                                        .accessibilityValue(model.fontSize.formatted() + " px")
+                                    Text(model.fontSize.formatted() + " px")
+                                        .monospacedDigit().foregroundStyle(.secondary).fixedSize()
                                 }
                                 Stepper(value: $model.offset, in: -300...300, step: 0.5) {
                                     Text(L10n.text("Time Offset: %@ s", String(format: "%+.1f", model.offset)))
@@ -264,7 +272,11 @@ struct CatalogDanmakuSettingsView: View {
                             Text(L10n.text("Uses Dandanplay first, then tries iQIYI and Tencent Video if no comments are found or the service is unavailable. Official public episode pages are sent to dmku, or to danmu.zxz.ee when dmku has none; stream URLs and playback headers are never sent."))
                                 .font(.caption).foregroundStyle(.secondary)
                             HStack {
-                                TextField(L10n.text("Video title"), text: $keyword).onSubmit { search() }.accessibilityIdentifier("danmaku.keyword")
+                                TextField(L10n.text("Video title"), text: $keyword)
+                                    #if os(iOS)
+                                    .submitLabel(.search)
+                                    #endif
+                                    .onSubmit(search).accessibilityIdentifier("danmaku.keyword")
                                 Button(L10n.text("Search")) { search() }.disabled(busy || keyword.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("danmaku.search")
                             }
                             if busy { ProgressView(L10n.text("Loading…")) }
@@ -365,6 +377,9 @@ struct CatalogDanmakuSettingsView: View {
         guard !busy else { return }
         let query = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
+        #if os(iOS)
+        dismissAppKeyboard()
+        #endif
         selectedAnime = nil; episodes = []; animes = []; searched = true
         let address = server
         perform {

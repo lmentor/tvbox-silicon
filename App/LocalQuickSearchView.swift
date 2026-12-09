@@ -14,6 +14,8 @@ struct LocalQuickSearchView: View {
     var metadata: TMDBMatch.Details? = nil
     var metadataNumbering = TMDBMatch.Numbering.season
     var metadataOffset = 0
+    var followItem: TMDBCatalog.Item? = nil
+    var showsFollowControl = true
     @State private var episodeDetails: [Episode.ID: String] = [:]
     @State private var selectedEpisode: Episode?
     @State private var choosingDownloads = false
@@ -39,8 +41,12 @@ struct LocalQuickSearchView: View {
     }
     private var detailOwner: DetailOwner { .init(selection: model.selectionRevision, video: model.detail) }
 
+    private var telegramRevision: String {
+        let library = TelegramLibrary.shared
+        return library.migrationGeneration.uuidString + "|" + library.accountRevision.uuidString + "|" + library.revision
+    }
     private var client: CatalogClient? {
-        guard let selection = model.selected, let config = store.subscription else { return nil }
+        guard let selection = model.selected, let config = store.subscription ?? TelegramSource.searchCatalog else { return nil }
         return CatalogClient(site: selection.site, origin: config.origin, jarURL: config.spiderURL).applying(config)
     }
 
@@ -58,7 +64,7 @@ struct LocalQuickSearchView: View {
                     HStack(spacing: 10) { ProgressView(); Text("正在查找播放资源…").font(.subheadline) }
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 16)
                 } else {
-                    Text(store.subscription == nil ? "添加订阅后即可搜索播放资源。" : "暂未找到匹配资源，可重新搜索。")
+                    Text(store.subscription == nil && TelegramSource.searchCatalog == nil ? "添加订阅后即可搜索播放资源。" : "暂未找到匹配资源，可重新搜索。")
                         .font(.subheadline).foregroundStyle(.secondary).padding(.vertical, 8)
                 }
                 if model.search.deadlineReached || model.deadlineReached {
@@ -78,6 +84,7 @@ struct LocalQuickSearchView: View {
                 cancelPlayback(); selectedEpisode = nil; historyLineOwner = nil; episodeDetails = [:]
             }
             .appOnChange(of: store.subscriptionRevision) { _, _ in cancelPlayback() }
+            .appOnChange(of: telegramRevision) { _, _ in cancelPlayback() }
             .appOnChange(of: model.selectedFlag) { _, _ in selectedEpisode = nil }
             .appOnChange(of: detailOwner, initial: true) { _, _ in restoreHistoryLine() }
             .task(id: detailOwner) {
@@ -126,18 +133,27 @@ struct LocalQuickSearchView: View {
                 DetailPlaybackControls(selection: selection, busy: loadingEpisode != nil, loadingMode: loadingMode) { mode in
                     if let episode = selection.episode { play(episode, mode: mode) }
                 }
+                ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
+                    if showsFollowControl, let item = followItem, item.mediaType == .tv {
+                        FollowShowControls(item: item, details: metadata,
+                                           source: FavoriteVideo(origin: client.origin, site: client.site, video: video))
+                    }
                     let favorite = FavoriteItem.video(FavoriteVideo(origin: client.origin, site: client.site, video: video))
                     let saved = store.favorites.contains(favorite)
                     Button { store.favorites.toggle(favorite) } label: {
                         Label(saved ? "已收藏" : "收藏", systemImage: saved ? "heart.fill" : "heart")
+                            .labelStyle(.iconOnly)
                             .font(.headline).foregroundStyle(saved ? Brand.rose : Color.primary)
                     }.controlButton().controlSize(.large)
+                        .accessibilityLabel(saved ? "取消收藏" : "收藏")
                         .accessibilityIdentifier("detail.favorite")
                     Button { choosingDownloads = true } label: {
-                        Label("下载", systemImage: "arrow.down.circle").font(.headline)
+                        Label("下载", systemImage: "arrow.down.circle").labelStyle(.iconOnly).font(.headline)
                     }.controlButton().controlSize(.large).disabled(model.episodes.isEmpty)
+                        .accessibilityLabel("下载")
                         .accessibilityIdentifier("detail.download")
+                }
                 }
                 if let count = queuedNotice {
                     Text("已添加 \(count) 集到下载队列").font(.footnote).foregroundStyle(.secondary)
@@ -145,6 +161,9 @@ struct LocalQuickSearchView: View {
             }
         } else {
             HStack(spacing: 8) {
+                if showsFollowControl, let item = followItem, item.mediaType == .tv {
+                    FollowShowControls(item: item, details: metadata)
+                }
                 if model.loadingDetail || model.search.busy { ProgressView().controlSize(.small) }
                 Image(systemName: "play.fill").foregroundStyle(Brand.accent)
                 Text(model.groups.isEmpty ? "选择下方播放资源" : "选择下方具体资源后播放").font(.subheadline)
@@ -161,11 +180,11 @@ struct LocalQuickSearchView: View {
             Text("\(model.search.completed)/\(model.search.total)").font(.caption).monospacedDigit().foregroundStyle(.secondary)
             Button {
                 cancelPlayback()
-                guard let config = store.subscription else { return }
+                guard let config = store.subscription ?? TelegramSource.searchCatalog else { return }
                 store.searchModel.suspend()
                 model.start(query, config: config) { store.hiddenSources.contains($0, origin: config.origin) }
             } label: { Image(systemName: "arrow.clockwise").frame(width: 44, height: 44).contentShape(Rectangle()) }
-                .buttonStyle(.plain).disabled(store.subscription == nil)
+                .buttonStyle(.plain).disabled(store.subscription == nil && TelegramSource.searchCatalog == nil)
                 .accessibilityLabel("重新搜索资源").accessibilityIdentifier("detail.quickSearch.retry")
         }
     }
@@ -206,7 +225,7 @@ struct LocalQuickSearchView: View {
                                 VStack(alignment: .leading, spacing: 7) {
                                     Text(video.name).font(.subheadline.weight(.semibold)).lineLimit(2)
                                     Text(video.remarks).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                    Text(SourceLabel(source.site.name).text).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    Text(SourceLabel(item.site.name).text).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                                 if model.rootSelectionID == item.id { Image(systemName: "checkmark.circle.fill").foregroundStyle(Brand.accent) }
                             }
@@ -315,7 +334,11 @@ struct LocalQuickSearchView: View {
                 details: DetailResourceMetadata.matching(metadata, title: video.name, year: video.year, flag: model.selectedFlag ?? ""),
                 numbering: metadataNumbering, offset: metadataOffset,
                 sourceTitle: video.name, flag: model.selectedFlag ?? "", fileDetails: episodeDetails)
-            LocalCatalogEpisodePanel(input: input, owner: (model.selected?.id ?? "") + "|" + (model.selectedFlag ?? ""), loading: loadingEpisode != nil) {
+            let watchedEpisodeID = client.flatMap { client in
+                histories(video, client: client).compactMap { $0.context.episode(in: model.episodes)?.id }.first
+            }
+            LocalCatalogEpisodePanel(input: input, owner: (model.selected?.id ?? "") + "|" + (model.selectedFlag ?? ""),
+                                     watchedEpisodeID: watchedEpisodeID, loading: loadingEpisode != nil) {
                 EmptyView()
             } episode: { value, list in
                 episodeButton(value, video: video, list: list)
@@ -464,9 +487,14 @@ struct LocalQuickSearchLifecycle: ViewModifier {
     @Environment(\.isLocalPageActive) private var pageActive
     @Environment(\.scenePhase) private var scenePhase
     @State private var onScreen = false
+    @State private var lastTelegramRevision: String?
     let model: LocalQuickSearchModel
     let query: String
     let enabled: Bool
+    private var telegramRevision: String {
+        let library = TelegramLibrary.shared
+        return library.migrationGeneration.uuidString + "|" + library.accountRevision.uuidString + "|" + library.revision
+    }
     func body(content: Content) -> some View {
         WithPerceptionTracking {
             content
@@ -479,14 +507,18 @@ struct LocalQuickSearchLifecycle: ViewModifier {
                 .appOnChange(of: store.subscriptionRevision) { _, _ in
                     model.reset(); startIfNeeded(force: true)
                 }
+                .appOnChange(of: telegramRevision) { _, _ in
+                    model.reset(); startIfNeeded(force: true)
+                }
                 .appOnChange(of: model.search.results.map(\.id)) { _, _ in model.reconcile() }
                 .appOnChange(of: model.search.deadlineReached) { _, expired in if expired { model.expireDetails() } }
         }
     }
 
     private func startIfNeeded(force: Bool = false) {
-        guard enabled, onScreen, pageActive, scenePhase == .active, let config = store.subscription else { return }
-        guard force || model.search.keyword != query else { return }
+        guard enabled, onScreen, pageActive, scenePhase == .active, let config = store.subscription ?? TelegramSource.searchCatalog else { return }
+        guard force || model.search.keyword != query || lastTelegramRevision != telegramRevision else { return }
+        lastTelegramRevision = telegramRevision
         store.searchModel.suspend()
         model.start(query, config: config) { store.hiddenSources.contains($0, origin: config.origin) }
         model.reconcile()

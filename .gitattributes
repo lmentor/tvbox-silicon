@@ -15,3 +15,8 @@
 
 # Preserve the upstream license bytes used by SOURCE-MANIFEST.json.
 Vendor/NativeASR/licenses/cargs-LICENSE.txt -text whitespace=cr-at-eol
+
+# Preserve pinned model resources and third-party license hashes.
+*.pb binary
+*.mlmodel binary
+Runtime/NodeHost/vendor/telegram/LICENSES.txt -text whitespace=cr-at-eol

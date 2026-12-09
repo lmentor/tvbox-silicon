@@ -272,6 +272,11 @@ private let panDisks: [(String, String)] = [("quark", "夸克"), ("aliyun", "阿
 private func panDiskName(_ id: String) -> String { panDisks.first { $0.0 == id }?.1 ?? id }
 
 struct PanSearchSettingsView: View {
+    private enum Field: Hashable {
+        case address, token, channels, plugins, include, exclude, concurrency, extensionParameters
+    }
+
+    @FocusState private var focusedField: Field?
     @State private var settings = PanSearchSettings.load()
     @State private var busy = false
     @State private var message: String?
@@ -279,8 +284,8 @@ struct PanSearchSettingsView: View {
     var body: some View {
         Form {
             Section("盘搜服务") {
-                TextField("盘搜地址", text: $settings.panApiBase).autocorrectionDisabled().textInputAutocapitalization(.never)
-                SecureField("访问令牌（可选）", text: $settings.panToken)
+                TextField("盘搜地址", text: $settings.panApiBase).focused($focusedField, equals: .address).autocorrectionDisabled().textInputAutocapitalization(.never)
+                SecureField("访问令牌（可选）", text: $settings.panToken).focused($focusedField, equals: .token)
                 Button("清除令牌") { settings.panToken = "" }
                 Toggle("自动本机检测链接有效性", isOn: $settings.panCheckLinks)
                 Text("支持 HTTP、HTTPS 服务地址，也可填写完整的 /api/search 地址。").font(.footnote).foregroundStyle(.secondary)
@@ -296,19 +301,19 @@ struct PanSearchSettingsView: View {
                 Button("全部类型") { settings.panCloudTypes = "" }
             }.listRowBackground(Color.clear)
             Section("搜索范围与筛选") {
-                TextField("TG 频道", text: $settings.panChannels, axis: .vertical)
-                TextField("插件", text: $settings.panPlugins, axis: .vertical)
+                TextField("TG 频道", text: $settings.panChannels, axis: .vertical).focused($focusedField, equals: .channels)
+                TextField("插件", text: $settings.panPlugins, axis: .vertical).focused($focusedField, equals: .plugins)
                 Text("留空使用服务默认配置；单独填 0 关闭；多个名称用逗号或换行分隔。").font(.footnote).foregroundStyle(.secondary)
-                TextField("包含关键词", text: $settings.panInclude, axis: .vertical)
-                TextField("排除关键词", text: $settings.panExclude, axis: .vertical)
+                TextField("包含关键词", text: $settings.panInclude, axis: .vertical).focused($focusedField, equals: .include)
+                TextField("排除关键词", text: $settings.panExclude, axis: .vertical).focused($focusedField, equals: .exclude)
                 Text("关键词用逗号或换行分隔；短语内的空格会保留。").font(.footnote).foregroundStyle(.secondary)
                 LocalGlassChoicePicker(title: "来源", selection: $settings.panSource,
                                        options: [.init("all", "全部"), .init("tg", "TG"), .init("plugin", "插件")])
                 LocalGlassChoicePicker(title: "结果类型", selection: $settings.panResult,
                                        options: [.init("merge", "合并链接"), .init("all", "全部"), .init("results", "原始结果")])
-                TextField("并发数（1–64，留空自动）", text: $settings.panConcurrency).keyboardType(.numberPad)
+                TextField("并发数（1–64，留空自动）", text: $settings.panConcurrency).focused($focusedField, equals: .concurrency).keyboardType(.numberPad)
                 Toggle("强制刷新服务缓存", isOn: $settings.panRefresh)
-                TextField("插件扩展参数（JSON 对象）", text: $settings.panExt, axis: .vertical).autocorrectionDisabled().textInputAutocapitalization(.never)
+                TextField("插件扩展参数（JSON 对象）", text: $settings.panExt, axis: .vertical).focused($focusedField, equals: .extensionParameters).autocorrectionDisabled().textInputAutocapitalization(.never)
             }.listRowBackground(Color.clear)
             Section {
                 Button(busy ? "正在保存…" : "保存盘搜设置") {
@@ -316,7 +321,13 @@ struct PanSearchSettingsView: View {
                     let value = settings
                     operation = Task {
                         defer { busy = false }
-                        do { try await value.configure(); try Task.checkCancellation(); try value.save(); message = "已保存" }
+                        do {
+                            try await value.configure()
+                            try Task.checkCancellation()
+                            try value.save()
+                            focusedField = nil
+                            message = "已保存"
+                        }
                         catch { if !Task.isCancelled { message = error.localizedDescription } }
                     }
                 }.disabled(busy)

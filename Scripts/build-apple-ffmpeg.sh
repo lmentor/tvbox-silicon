@@ -15,7 +15,7 @@ read -r -a selected_slices <<< "$SLICES"
 for slice in "${selected_slices[@]}"; do
   case "$slice" in
     ios) ;;
-    *) echo "This maintained route builds only iOS arm64." >&2; exit 2 ;;
+    *) echo "This maintained route builds only ios; the source export supports iOS device builds only." >&2; exit 2 ;;
   esac
 done
 PROJECT_ROOT="$PWD"

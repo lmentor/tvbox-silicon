@@ -28,7 +28,11 @@ struct LocalDanmakuSettingsView: View {
             }.navigationTitle("弹幕")
                 .task(id: store.subscription?.importedAt) {
                     hasBuiltin = false
-                    if let subscription = store.subscription { hasBuiltin = await NativeDanmakuCatalog.hasBuiltin(subscription: subscription) }
+                    if let subscription = store.subscription {
+                        let available = await NativeDanmakuCatalog.hasBuiltin(subscription: subscription)
+                        guard !Task.isCancelled else { return }
+                        hasBuiltin = available
+                    }
                 }
                 .appOnChange(of: enabled) { _, _ in notify() }
                 .appOnChange(of: automatic) { _, _ in notify() }
@@ -41,6 +45,15 @@ struct LocalDanmakuSettingsView: View {
 struct LocalOnlineSubtitleSettingsView: View {
     @State private var config = LocalOnlineSubtitlePreferences.load()
     @State private var status = ""
+
+    private func save() {
+        do {
+            try config.save()
+            dismissAppKeyboard()
+            status = "已保存"
+        } catch { status = error.localizedDescription }
+    }
+
     var body: some View {
         SettingsPage(title: "在线字幕", symbol: "captions.bubble") {
             SettingsGroup(title: "在线字幕来源") {
@@ -54,12 +67,16 @@ struct LocalOnlineSubtitleSettingsView: View {
                 Picker("字幕语言", selection: $config.language) { Text("中文").tag("zh"); Text("英文").tag("en") }
                 SecureField("Assrt Token", text: $config.assrtToken)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .submitLabel(.done).onSubmit(save)
                 if !config.assrtToken.isEmpty { Button("清除已保存的密钥") { config.assrtToken = ""; status = "密钥将在保存后清除" } }
-                Button("保存在线字幕设置") {
-                    do { try config.save(); status = "已保存" } catch { status = error.localizedDescription }
-                }.settingsButton(prominent: true).accessibilityIdentifier("settings.subtitles.save")
+                Button("保存在线字幕设置", action: save)
+                    .settingsButton(prominent: true).accessibilityIdentifier("settings.subtitles.save")
                 if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: LocalBackupReload.changed)) { note in
+            guard LocalBackupReload.includes(note, [.onlineSubtitles]) else { return }
+            config = LocalOnlineSubtitlePreferences.load(); status = ""
         }
     }
 }

@@ -1,8 +1,9 @@
 # Native AVS2 and AVS3 video dependencies
 
-This directory retains the pinned AVS2/AVS3 dependency metadata and local patches.
-`SOURCE-INVENTORY.json` records every repository, revision, URL and SHA-256.
-Run `Scripts/fetch-vendor-dependencies.py` to restore archives into ignored `sources/`.
+This directory retains pinned source metadata, patches and licenses for the
+independent iOS edition. Scripts/fetch-vendor-dependencies.py prepares the
+archives listed in Vendor/dependency-downloads.json. SOURCE-INVENTORY.json
+records every original repository, revision, URL and SHA-256.
 
 | Dependency | Pinned source | License |
 | --- | --- | --- |
@@ -46,4 +47,4 @@ limitations in `Vendor/AV3A/UPSTREAM.md` continue to apply.
 
 Compilation and linkage do not establish real-device playback, real-time 4K
 performance, seek correctness, complete damaged-stream handling or HDR color
-fidelity. 
+fidelity.

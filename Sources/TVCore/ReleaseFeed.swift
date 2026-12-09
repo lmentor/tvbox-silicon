@@ -64,7 +64,7 @@ public struct ReleaseFeed: Codable, Sendable, Equatable {
         #endif
     }
 
-    /// The Mac's Sparkle appcast, published with the website by Scripts/make-appcast.sh. One per package:
+    /// The Mac's Sparkle appcast, published with the website by the release feed generator. One per package:
     /// a feed's entry has a single download, so Apple silicon and Intel Macs read different files.
     public static var appcastAddress: URL { appcastAddress(intelMac: isIntelMac) }
     public static func appcastAddress(intelMac: Bool) -> URL {

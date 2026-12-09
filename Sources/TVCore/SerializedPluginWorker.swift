@@ -204,5 +204,9 @@ final class SerializedPluginWorker: @unchecked Sendable {
         return "{\"request\":\"\(id)\"," + json.dropFirst()
     }
 
-
+    // Bounded scheduling metrics, also used to synchronize concurrency tests.
+    var scheduling: (pending: Int, callers: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return (pending.count, running.reduce(0) { $0 + $1.waiters.count + $1.ending.count } + pending.reduce(0) { $0 + $1.waiters.count })
+    }
 }

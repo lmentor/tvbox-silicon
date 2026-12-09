@@ -5,7 +5,8 @@ import TVCore
 
 /// Ordered rules and artwork are copied from the installed MacCat. One match per group,
 /// with probed media fields taking priority over release-name guesses.
-struct PlayerBadgeRules {
+struct PlayerBadgeRules: Sendable {
+    let revision = UUID()
     struct Row: Codable, Identifiable, Sendable {
         let id: String
         let name: String
@@ -16,7 +17,7 @@ struct PlayerBadgeRules {
         let flags: String?
     }
     struct Document: Decodable { let filters: [Row] }
-    struct Compiled {
+    struct Compiled: Sendable {
         let row: Row
         let expression: NSRegularExpression
     }
@@ -64,17 +65,21 @@ struct PlayerBadgeRules {
             return Compiled(row: row, expression: expression)
         }
     }
-    func matches(title: String, overrides: [String: String]) -> [Row] {
+    func matches(title: String, overrides: [String: String], cancelled: @Sendable () -> Bool = { false }) -> [Row] {
+        guard !cancelled() else { return [] }
         let title = String(title.prefix(4096))
         if let cached = matchCache.rows(title: title, overrides: overrides) { return cached }
         var groups = Set<String>()
-        let rows: [Row] = rules.compactMap { rule in
-            guard !groups.contains(rule.row.groupId) else { return nil }
+        var rows: [Row] = []
+        for rule in rules {
+            guard !cancelled() else { return [] }
+            guard !groups.contains(rule.row.groupId) else { continue }
             let text = overrides[rule.row.groupId] ?? title
-            guard rule.expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil else { return nil }
+            guard rule.expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil else { continue }
             groups.insert(rule.row.groupId)
-            return rule.row
+            rows.append(rule.row)
         }
+        guard !cancelled() else { return [] }
         matchCache.store(rows, title: title, overrides: overrides)
         return rows
     }

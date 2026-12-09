@@ -3,14 +3,19 @@ import Foundation
 /// Native TMDB v3 response adapter; matching rules are shared with the built-in service.
 enum CustomTMDBService {
     static func object(_ path: String, _ parameters: [String: String] = [:], config: TMDBServiceSettings,
-                       session: URLSession, refresh: Bool = false) async throws -> [String: Any] {
+                       session: URLSession, refresh: Bool = false, cache: TMDBResponseCache = .shared) async throws -> [String: Any] {
         var request = try config.request(path: path, parameters: parameters)
         if refresh {
             request.cachePolicy = .reloadIgnoringLocalCacheData
             request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         }
-        let data = try await config.data(for: request, session: session)
-        guard data.count <= 12 * 1024 * 1024 else { throw URLError(.dataLengthExceedsMaximum) }
+        let lifetime: TimeInterval
+        if path.hasPrefix("search/") { lifetime = 24 * 3600 }
+        else if path.hasPrefix("tv/"), path.split(separator: "/").dropFirst().first.flatMap({ Int($0) }) != nil { lifetime = 3600 }
+        else if parameters["page"] != nil || path.hasPrefix("trending/") || path == "person/popular" { lifetime = 900 }
+        else { lifetime = 6 * 3600 }
+        let data = try await cache.data(for: request, config: config, session: session, refresh: refresh, lifetime: lifetime)
+        try Task.checkCancellation()
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw URLError(.badServerResponse) }
         return json
     }
@@ -74,8 +79,9 @@ enum CustomTMDBService {
     }
 
     static func details(_ type: TMDBMatch.MediaType, id: Int, season: Int?, language: String,
-                        config: TMDBServiceSettings, session: URLSession) async throws -> TMDBMatch.Details {
-        let json = try await object("\(type.rawValue)/\(id)", ["language": language, "append_to_response": "credits,images,videos,recommendations,external_ids", "include_image_language": "zh,en,null"], config: config, session: session)
+                        config: TMDBServiceSettings, session: URLSession, artworkOnly: Bool = false) async throws -> TMDBMatch.Details {
+        let appended = artworkOnly ? "images,external_ids" : "credits,images,recommendations,external_ids"
+        let json = try await object("\(type.rawValue)/\(id)", ["language": language, "append_to_response": appended, "include_image_language": "zh,en,null"], config: config, session: session)
         guard let title = item(json, kind: type, config: config) else { throw URLError(.cannotParseResponse) }
         let credits = json["credits"] as? [String: Any] ?? [:]
         func person(_ value: [String: Any]) -> TMDBMatch.Person {
@@ -86,7 +92,7 @@ enum CustomTMDBService {
                                    year: (value["air_date"] as? String).flatMap { Int($0.prefix(4)) }, poster: config.image(value["poster_path"] as? String))
         }
         var chosen: TMDBMatch.Season?
-        if type == .tv, let number = season ?? seasons.first(where: { $0.number > 0 })?.number {
+        if !artworkOnly, type == .tv, let number = season ?? seasons.first(where: { $0.number > 0 })?.number {
             let data = try await object("tv/\(id)/season/\(number)", ["language": language], config: config, session: session)
             chosen = TMDBMatch.Season(number: number, name: data["name"] as? String ?? "", overview: data["overview"] as? String ?? "",
                 poster: config.image(data["poster_path"] as? String), year: (data["air_date"] as? String).flatMap { Int($0.prefix(4)) },
@@ -151,7 +157,7 @@ enum CustomTMDBService {
 
     static func catalogSearch(query: String, kind: TMDBCatalog.SearchKind, page: Int, feed: TMDBCatalog.SearchFeed,
                               filter: TMDBCatalog.Filter?, personID: Int?, keywords: Bool, language: String,
-                              config: TMDBServiceSettings, session: URLSession) async throws -> TMDBCatalog.SearchPage {
+                              config: TMDBServiceSettings, session: URLSession, refresh: Bool = false) async throws -> TMDBCatalog.SearchPage {
         let mediaKind = filter?.kind ?? kind
         var path: String
         var values = ["language": language, "page": String(max(1, page))]
@@ -171,7 +177,7 @@ enum CustomTMDBService {
         } else if !query.isEmpty { path = "search/\(mediaKind.rawValue)"; values["query"] = query }
         else if feed == .popular || mediaKind == .person { path = "\(mediaKind.rawValue)/popular" }
         else { path = "trending/\(mediaKind.rawValue)/\(feed.rawValue)" }
-        let json = try await object(path, values, config: config, session: session)
+        let json = try await object(path, values, config: config, session: session, refresh: refresh)
         let result = personID == nil ? rows(json) : rows(json, key: "cast") + rows(json, key: "crew")
         var seen = Set<String>()
         let items = mediaKind == .person && personID == nil || keywords ? [] : result.compactMap { item($0, kind: personID == nil ? TMDBMatch.MediaType(rawValue: mediaKind.rawValue) : nil, config: config) }.filter { seen.insert($0.key).inserted }

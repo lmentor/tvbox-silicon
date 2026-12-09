@@ -15,9 +15,16 @@ import Perception
     private static var undoFile: URL { directory.appendingPathComponent("undo.json") }
     private static var pendingFile: URL { directory.appendingPathComponent("pending.json") }
     static var undoAvailable: Bool { FileManager.default.fileExists(atPath: undoFile.path) }
+    static var undoDate: Date? {
+        guard undoAvailable else { return nil }
+        return (try? FileManager.default.attributesOfItem(atPath: undoFile.path)[.modificationDate]) as? Date
+    }
+    static func discardUndo() { try? FileManager.default.removeItem(at: undoFile) }
 
     static func snapshot(_ store: Store, portable: Bool,
                          categories: Set<LocalBackupCategory> = Set(LocalBackupCategory.allCases)) async throws -> LocalBackupPayload {
+        await store.loadSavedSubscriptions()
+        try Task.checkCancellation()
         var value = LocalBackupPayload()
         func encode<T: Encodable>(_ item: T) throws -> Data {
             let data = try JSONEncoder().encode(item)
@@ -87,6 +94,8 @@ import Perception
         let categories = categories.intersection(incoming.restoreCategories)
         guard !categories.isEmpty else { return }
         try validate(incoming)
+        await store.loadSavedSubscriptions()
+        try Task.checkCancellation()
         try beginRestore(store)
         defer { finishRestore(store) }
         store.stopForBackupRestore()
@@ -97,6 +106,8 @@ import Perception
     }
     static func undo(_ store: Store) async throws {
         let previous = try readJournal(undoFile)
+        await store.loadSavedSubscriptions()
+        try Task.checkCancellation()
         try beginRestore(store)
         defer { finishRestore(store) }
         store.stopForBackupRestore()
@@ -107,6 +118,7 @@ import Perception
         try FileManager.default.removeItem(at: undoFile)
     }
     static func recover(_ store: Store) async -> Bool {
+        if LocalBackupMigration.hasPendingRestore { return await LocalBackupMigration.recover(store) }
         guard !recoveryInProgress, !store.restoringBackup || store.backupRecoveryRequired else { return false }
         guard FileManager.default.fileExists(atPath: pendingFile.path) else {
             if store.backupRecoveryRequired { finishRestore(store) }
@@ -191,6 +203,7 @@ import Perception
             try synchronizeDefaults(store)
             try writeJournal(bytes, to: undoFile)
             try FileManager.default.removeItem(at: pendingFile)
+            await LocalBackupMigration.discardUndo()
         } catch {
             let original = error
             do {
@@ -205,7 +218,7 @@ import Perception
         try bytes.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
-    private static func apply(_ value: LocalBackupPayload, categories: Set<LocalBackupCategory>, replacing: Bool,
+    static func apply(_ value: LocalBackupPayload, categories: Set<LocalBackupCategory>, replacing: Bool,
                               activate: Bool, liveSnapshot: Data? = nil, store: Store) async throws {
         let decoder = JSONDecoder()
         if categories.contains(.liveSubscriptions) {

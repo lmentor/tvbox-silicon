@@ -68,6 +68,12 @@ typealias MusicTrack = TVCore.MusicTrack
 
     let player = AVQueuePlayer()
     private var wantsPlayback = true
+    private var audioInterrupted = false
+    private var interruptionResumeGeneration: UUID?
+    private var interruptionNextQueue: MusicQueue?
+    #if os(iOS)
+    @PerceptionIgnored private var audioInterruptionObserver: PlayerAudioInterruption?
+    #endif
     private let backgroundTask = MusicPlaybackBackgroundTask()
     private let sleepFade = PlaybackSleepFade()
     private var sleepFadeRevision: UUID?
@@ -96,6 +102,7 @@ typealias MusicTrack = TVCore.MusicTrack
     private var cache = MusicStreamCache()
     private var recovery = MusicRecovery()
     private var itemObservation: NSKeyValueObservation?
+    private var itemHasBeenReady = false
     private var rateObservation: NSKeyValueObservation?
     private var observers: [NSObjectProtocol] = []
     private var timeObserver: Any?
@@ -106,7 +113,7 @@ typealias MusicTrack = TVCore.MusicTrack
     private var recordedPlay = false
     private var lyricsFor: String?
     private var lastSavedPosition: Double = -10
-    /// AVPlayer gets this long from a stream being set to sound playing before the stream counts as failed.
+    /// No network progress during preparation, or no sound after readiness, is bounded.
     static let startWindow: Duration = .seconds(10)
 
     // MARK: TVBox episodes (#289)
@@ -139,6 +146,11 @@ typealias MusicTrack = TVCore.MusicTrack
         player.volume = Float(volume)
         player.actionAtItemEnd = .pause
         observeSleepTimer()
+        #if os(iOS)
+        audioInterruptionObserver = PlayerAudioInterruption { [weak self] began, shouldResume in
+            self?.handleAudioInterruption(began: began, shouldResume: shouldResume)
+        }
+        #endif
         currentItemObservation = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in self?.adoptPreparedIfAdvanced() }
         }
@@ -247,21 +259,24 @@ typealias MusicTrack = TVCore.MusicTrack
 
     /// The next song, or the first again when the whole queue repeats.
     func next() {
+        interruptionResumeGeneration = nil
+        interruptionNextQueue = nil
         cancelSleepFade()
         adoptPreparedIfAdvanced()
         if let prepared, prepared.origin == generation, preparationIsFresh(prepared), player.items().contains(where: { $0 === prepared.item }) {
-            wantsPlayback = true
+            wantsPlayback = acceptAudioForPlaybackRequest()
             player.advanceToNextItem()
             adoptPreparedIfAdvanced()
-            player.play()
+            if wantsPlayback { player.play() }
             return
         }
         if preparationTask != nil, intendedNextQueue != nil, !advancingPreparation {
             // Keep the playing item and the one resolver request alive. Its
             // result will advance this queue without repeating provider work.
+            guard acceptAudioForPlaybackRequest() else { pause(); return }
             wantsPlayback = true
             advancingPreparation = true
-            backgroundTask.begin()
+            if wantsPlayback { backgroundTask.begin() }
             if player.timeControlStatus != .playing { phase = .resolving }
             return
         }
@@ -356,23 +371,35 @@ typealias MusicTrack = TVCore.MusicTrack
     /// Plays `tracks` after everything already queued; with nothing playing, plays them now.
     func addToUpNext(_ tracks: [MusicTrack]) {
         adoptPreparedIfAdvanced()
-        guard !tracks.isEmpty else { return }
-        guard var queue else { play(MusicQueue(tracks: tracks)); return }
-        if let current = queue.current, tracks.contains(where: { ($0.source != nil) != (current.source != nil) }) {
-            queue.preservePlaybackOrder()
+        let additions = MusicQueue.uniqueAdditions(tracks, existing: queue?.tracks ?? [])
+        guard !additions.isEmpty else { return }
+        if var queue {
+            if let current = queue.current, additions.contains(where: { ($0.source != nil) != (current.source != nil) }) {
+                queue.preservePlaybackOrder()
+            }
+            queue.append(additions)
+            self.queue = queue
+            unshuffled?.append(contentsOf: additions)
+            refreshPreparation()
+        } else {
+            play(MusicQueue(tracks: additions))
         }
-        queue.append(tracks)
-        self.queue = queue
-        unshuffled?.append(contentsOf: tracks)
-        refreshPreparation()
+        // Also save a newly installed queue while its first stream is still
+        // resolving. Play may apply random mode, so persist the installed pass.
+        if let updated = self.queue {
+            library.saveResumePoint(MusicResumePoint(queue: updated, position: currentSeconds))
+        }
+        library.flush()
     }
 
     /// Back to the start of the song once a few seconds played, otherwise to the song before.
     func previous() {
+        interruptionResumeGeneration = nil
+        interruptionNextQueue = nil
         backgroundTask.end()
         let fading = sleepFadeRevision != nil
         cancelSleepFade()
-        if fading { wantsPlayback = true }
+        if fading { wantsPlayback = !audioInterrupted }
         adoptPreparedIfAdvanced()
         advancingPreparation = false
         updateAutomaticAdvance()
@@ -392,17 +419,53 @@ typealias MusicTrack = TVCore.MusicTrack
         loadCurrent(at: nil)
     }
 
+    /// Edits the visible queue without restarting an unaffected current song.
+    /// A native advance may have changed its index before the UI redraws; the
+    /// displayed occurrence is valid as long as the track order still matches.
+    func removeFromQueue(at index: Int, expectedTracks: [MusicTrack]) {
+        adoptPreparedIfAdvanced()
+        guard var queue, queue.tracks == expectedTracks, queue.tracks.indices.contains(index) else { return }
+        let removedCurrent = index == queue.index
+        let shouldContinue = wantsPlayback
+        guard let removed = queue.remove(at: index) else { return }
+        // A prepared item carries its old queue snapshot. Discard it before
+        // publishing the edit so it cannot bring a removed occurrence back.
+        cancelPreparation()
+        if let originalIndex = unshuffled?.firstIndex(of: removed) { unshuffled?.remove(at: originalIndex) }
+        guard queue.current != nil else {
+            self.queue = nil
+            stop()
+            library.saveResumePoint(nil)
+            library.flush()
+            return
+        }
+        self.queue = queue
+        if removedCurrent {
+            synchronizePlaybackMode()
+            consecutiveFailures = 0
+            loadCurrent(at: nil, playImmediately: shouldContinue)
+        } else {
+            prepareNextIfNeeded()
+        }
+        if let edited = self.queue {
+            library.saveResumePoint(MusicResumePoint(queue: edited, position: removedCurrent ? 0 : currentSeconds))
+            library.flush()
+        }
+    }
+
     /// Keep the current item and its observers running until the requested channel is ready.
     /// A failed manual request restores that item, or resolves the remaining channels when
     /// there was no playable old item to return to.
     func choose(_ candidate: MusicCandidate) {
+        interruptionResumeGeneration = nil
+        interruptionNextQueue = nil
         cancelSleepFade()
         adoptPreparedIfAdvanced()
         guard let track else { return }
         let previousSelection = selection, previousItem = player.currentItem
         let run = generation
         pendingFailureSkip = nil
-        task?.cancel(); startWatch?.cancel()
+        task?.cancel(); startWatch?.cancel(); startWatch = nil
         cancelPreparation()
         failureDetail = nil
         if previousItem == nil || previousItem?.status == .failed { phase = wantsPlayback ? .resolving : .paused }
@@ -415,6 +478,7 @@ typealias MusicTrack = TVCore.MusicTrack
                 self.record(chosen.attempts)
                 let at = previousSelection.flatMap { MusicRecovery.canResume(from: $0.probe, to: chosen.probe) ? self.currentSeconds : nil }
                 let next = UUID(); self.generation = next; self.recovery = MusicRecovery()
+                if self.interruptionResumeGeneration == run { self.interruptionResumeGeneration = next }
                 self.start(chosen, at: at, run: next)
             } catch {
                 guard self.generation == run, !Task.isCancelled else { return }
@@ -438,6 +502,7 @@ typealias MusicTrack = TVCore.MusicTrack
                     self.record(chosen.attempts)
                     let at = previousSelection.flatMap { MusicRecovery.canResume(from: $0.probe, to: chosen.probe) ? self.currentSeconds : nil }
                     let next = UUID(); self.generation = next; self.recovery = MusicRecovery()
+                    if self.interruptionResumeGeneration == run { self.interruptionResumeGeneration = next }
                     self.start(chosen, at: at, run: next)
                 } catch {
                     guard self.generation == run, !Task.isCancelled else { return }
@@ -457,8 +522,12 @@ typealias MusicTrack = TVCore.MusicTrack
     func toggle() {
         adoptPreparedIfAdvanced()
         switch phase {
-        case .playing, .loading: pause()
+        case .playing, .loading, .resolving: pause()
         case .paused:
+            guard acceptAudioForPlaybackRequest() else {
+                pause()
+                return
+            }
             cancelSleepFade()
             wantsPlayback = true
             if let deferred = deferredSourceHandoff, deferred.run == generation {
@@ -466,23 +535,26 @@ typealias MusicTrack = TVCore.MusicTrack
                 handOff(deferred.stream, reason: deferred.reason, picture: deferred.picture)
                 return
             }
-            if player.currentItem != nil { activateAudioSession(); player.play(); phase = .loading }
+            if player.currentItem != nil { player.play(); phase = .loading; watchForStall() }
             else if pendingFailureSkip == generation {
                 pendingFailureSkip = nil
                 next()
             } else { phase = .resolving }
         case .failed: retry()
-        case .idle, .resolving: break
+        case .idle: break
         }
     }
 
     func pause() {
+        interruptionResumeGeneration = nil
+        interruptionNextQueue = nil
         pendingVideoHandoff = nil
         cancelSleepFade()
         adoptPreparedIfAdvanced()
         backgroundTask.end()
         guard phase == .playing || phase == .loading || phase == .resolving || phase == .paused else { return }
         wantsPlayback = false
+        startWatch?.cancel(); startWatch = nil
         cancelPreparation(preservingPrepared: true)
         player.pause(); phase = .paused
         saveResumePoint(force: true)
@@ -517,6 +589,11 @@ typealias MusicTrack = TVCore.MusicTrack
 
     /// Stops and hides the player. Where listening was stays saved, to continue from the Music page.
     func stop() {
+        // Video/live takeover also calls Stop while music is already idle.
+        // Keep cancellation below, but only flush a playback state we retire.
+        let shouldFlush = phase != .idle || queue != nil || player.currentItem != nil
+        interruptionResumeGeneration = nil
+        interruptionNextQueue = nil
         pendingVideoHandoff = nil
         cancelSleepFade()
         adoptPreparedIfAdvanced()
@@ -525,13 +602,13 @@ typealias MusicTrack = TVCore.MusicTrack
         pendingFailureSkip = nil
         saveResumePoint(force: true)
         generation = UUID()
-        task?.cancel(); startWatch?.cancel(); lyricsTask?.cancel()
+        task?.cancel(); startWatch?.cancel(); startWatch = nil; lyricsTask?.cancel()
         tearDownItem()
         queue = nil; selection = nil; attempts = []; phase = .idle; failureDetail = nil; notice = nil; presentsPlayer = false
         sourceStream = nil; givenStream = nil
         deferredSourceHandoff = nil
         position = 0; duration = nil; seekingTo = nil; lyrics = nil; lyricsFor = nil; lyricsOffset = 0
-        library.flush()
+        if shouldFlush { library.flush() }
     }
 
     // MARK: - Playback
@@ -543,16 +620,19 @@ typealias MusicTrack = TVCore.MusicTrack
     }
 
     /// Finds a channel for the queue's current song and plays it.
-    private func loadCurrent(at resumeAt: Double?) {
+    private func loadCurrent(at resumeAt: Double?, playImmediately: Bool = true) {
         guard let track else { return }
         cancelSleepFade()
         let run = UUID(); generation = run
-        wantsPlayback = true
-        backgroundTask.begin()
+        interruptionResumeGeneration = nil
+        interruptionNextQueue = nil
+        wantsPlayback = playImmediately && acceptAudioForPlaybackRequest()
+        if wantsPlayback { backgroundTask.begin() }
+        else { backgroundTask.end() }
         pendingFailureSkip = nil
         deferredSourceHandoff = nil
         pendingVideoHandoff = nil
-        task?.cancel(); startWatch?.cancel(); lyricsTask?.cancel()
+        task?.cancel(); startWatch?.cancel(); startWatch = nil; lyricsTask?.cancel()
         tearDownItem()
         selection = nil; attempts = []; failureDetail = nil; sourceStream = nil
         position = resumeAt ?? 0; duration = track.duration; seekingTo = nil
@@ -560,7 +640,7 @@ typealias MusicTrack = TVCore.MusicTrack
         lyricsOffset = savedLyricsOffset(for: track.id)
         cache = MusicStreamCache(); recovery = MusicRecovery()
         requestedAt = Date()
-        phase = .resolving
+        phase = wantsPlayback ? .resolving : .paused
         if let source = track.source { loadSource(source, track: track, at: resumeAt, run: run); return }
         let resolver = MusicResolver(preferences: preferences), preference = preferences.quality, cache = cache
         // A downloaded song plays from its file, with no channel to find.
@@ -599,21 +679,28 @@ typealias MusicTrack = TVCore.MusicTrack
 
     /// Plays a stream, watching for its failure and its end, and for no sound within the start window.
     @discardableResult private func setItem(url: URL, headers: [String: String], metadata track: MusicTrack, at seconds: Double?, run: UUID, preparedItem: AVPlayerItem? = nil) -> AVPlayerItem {
+        // Resolution can span an audio interruption. An AVPlayer clock may
+        // advance even when the system has denied this app audio output.
+        if wantsPlayback { wantsPlayback = activateAudioSession() }
         if wantsPlayback { backgroundTask.begin() }
         else { backgroundTask.end() }
-        activateAudioSession()
-        let asset = AVURLAsset(url: url, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        // FLAC's default approximate seek can report the requested time while
+        // decoding earlier samples. Lyrics and resume need the exact audio timeline.
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true,
+                                                "AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = preparedItem ?? AVPlayerItem(asset: asset)
+        itemHasBeenReady = item.status == .readyToPlay
         item.preferredForwardBufferDuration = 15
         #if os(tvOS)
         // AVKit's transport bar and info panel show the song from these.
         item.externalMetadata = Self.metadata(for: track)
         #endif
         itemObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            let failed = item.status == .failed, detail = item.error.map { String(describing: type(of: $0)) + " " + (($0 as NSError).code.description) }
+            let status = item.status, detail = item.error.map { String(describing: type(of: $0)) + " " + (($0 as NSError).code.description) }
             Task { @MainActor [weak self, weak item] in
-                guard let self, let item, self.generation == run, self.player.currentItem === item, failed else { return }
-                self.playbackFailed("item failed \(detail ?? "-")", run: run)
+                guard let self, let item, self.generation == run, self.player.currentItem === item else { return }
+                if status == .readyToPlay { self.itemHasBeenReady = true }
+                if status == .failed { self.playbackFailed("item failed \(detail ?? "-")", run: run) }
             }
         }
         observers.append(NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self, weak item] note in
@@ -652,14 +739,52 @@ typealias MusicTrack = TVCore.MusicTrack
         if wantsPlayback { player.play() }
         else { player.pause() }
         if preparedItem != nil { statusChanged(player.timeControlStatus) }
-        // Buffering, pausing and interruptions are not failures; no sound at all within the window is.
-        startWatch = Task { [weak self, weak item] in
-            try? await Task.sleep(for: Self.startWindow)
-            guard let self, let item, !Task.isCancelled, self.generation == run,
-                  self.player.currentItem === item, self.phase == .loading, self.player.rate > 0 else { return }
-            self.playbackFailed("no sound within 10 s", run: run)
-        }
+        watchForStall()
         return item
+    }
+
+    /// Keep route changes and stalled media requests within the existing recovery
+    /// budget. A waiting AVPlayer can report rate zero while playback is requested.
+    private func watchForStall() {
+        guard startWatch == nil, wantsPlayback, phase == .loading, let item = player.currentItem else { return }
+        backgroundTask.begin()
+        let run = generation
+        let remoteFLAC = !itemHasBeenReady && (selection.map {
+            $0.probe.format.codec == .flac && ["http", "https"].contains($0.stream.url.scheme?.lowercased() ?? "")
+        } ?? false)
+        startWatch = Task { [weak self, weak item] in
+            guard let item else { return }
+            @MainActor func transferredBytes() -> Int64 {
+                (item.accessLog()?.events ?? []).reduce(0) { total, event in
+                    let (sum, overflow) = total.addingReportingOverflow(max(0, event.numberOfBytesTransferred))
+                    return overflow ? Int64.max : sum
+                }
+            }
+            let window = Self.startWindow.components
+            let seconds = Double(window.seconds) + Double(window.attoseconds) / 1e18
+            var readiness = MusicPlaybackReadiness(allowsPreparation: remoteFLAC && item.status == .unknown,
+                                                   initialBytes: transferredBytes(), inactivityLimit: seconds)
+            let began = ContinuousClock.now
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: min(.seconds(1), Self.startWindow / 4)) } catch { return }
+                guard let self, self.generation == run, self.player.currentItem === item,
+                      self.wantsPlayback, self.phase == .loading else { return }
+                let duration = began.duration(to: .now).components
+                let elapsed = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
+                let preparing = readiness.isPreparing
+                let bytes = transferredBytes()
+                if item.status == .readyToPlay { self.itemHasBeenReady = true }
+                let failure = readiness.update(elapsed: elapsed, ready: self.itemHasBeenReady, transferredBytes: bytes)
+                if preparing && !readiness.isPreparing {
+                    Diagnostics.shared.record(.info, "music", "audio prepared in \(String(format: "%.1f", elapsed))s bytes=\(bytes)")
+                }
+                if let failure {
+                    self.startWatch = nil
+                    self.playbackFailed(failure.rawValue, run: run)
+                    return
+                }
+            }
+        }
     }
 
     /// A TVBox episode: its source gives the stream, unless the page that started the queue already has it.
@@ -781,13 +906,13 @@ typealias MusicTrack = TVCore.MusicTrack
             return
         }
         if repeatMode == .one || repeatMode == .all && queue?.hasNext != true && queue?.repeatingTrackCount == 1 {
-            seek(to: 0); activateAudioSession(); player.play(); phase = .loading
+            guard activateAudioSession() else { pause(); return }
+            seek(to: 0); player.play(); phase = .loading; watchForStall()
             return
         }
         if canAdvance { next(); return }
-        phase = .paused
         seek(to: 0)
-        saveResumePoint(force: true)
+        pause()
     }
 
     /// No channel could play the song: skip it while a queue goes on, otherwise stop and say why.
@@ -818,7 +943,7 @@ typealias MusicTrack = TVCore.MusicTrack
         if wantsPlayback { backgroundTask.begin() }
         Diagnostics.shared.record(.warning, "music", "playback failed \(selection.candidate.provider.rawValue): \(reason)")
         let at = currentSeconds, previous = selection.probe
-        startWatch?.cancel()
+        startWatch?.cancel(); startWatch = nil
         let hadBudget = recovery.resolvesLeft > 0
         var step = recovery.next(failed: selection.candidate, untried: alternatives)
         // A newly discovered platform or another import can still work when the original
@@ -838,6 +963,10 @@ typealias MusicTrack = TVCore.MusicTrack
                 return nil
             }).union([selection.candidate.id])
             let next = UUID(); generation = next
+            // Automatic recovery replaces this song's stream. Carry only an
+            // existing interruption intent; a listener pause/selection already
+            // removed its token and must never be rearmed here.
+            if interruptionResumeGeneration == run { interruptionResumeGeneration = next }
             task?.cancel()
             tearDownItem()
             position = at
@@ -882,7 +1011,7 @@ typealias MusicTrack = TVCore.MusicTrack
     private func fail(_ error: MusicProviderError, message: String? = nil) {
         backgroundTask.end()
         cancelPreparation()
-        startWatch?.cancel()
+        startWatch?.cancel(); startWatch = nil
         failureDetail = failureDetail ?? error.detail
         phase = .failed(message ?? error.localizedDescription)
         // Another version of the song waiting for the listener's choice is not a failure.
@@ -928,10 +1057,12 @@ typealias MusicTrack = TVCore.MusicTrack
         guard track != nil else { return }
         switch status {
         case .playing:
+            itemHasBeenReady = true
             backgroundTask.end()
             if sleepFadeRevision != nil { return }
             guard wantsPlayback else { player.pause(); return }
-            if phase == .loading || phase == .paused { phase = .playing; startWatch?.cancel() }
+            startWatch?.cancel(); startWatch = nil
+            if phase == .loading || phase == .paused { phase = .playing }
             if let set = streamSetAt {
                 streamSetAt = nil
                 Diagnostics.shared.record(.info, "music", String(format: "sound after %.1fs (stream %.1fs) at %.0fs", Date().timeIntervalSince(requestedAt), Date().timeIntervalSince(set), position))
@@ -945,7 +1076,9 @@ typealias MusicTrack = TVCore.MusicTrack
             prepareNextIfNeeded()
         case .waitingToPlayAtSpecifiedRate:
             if phase == .playing { phase = .loading }
+            watchForStall()
         case .paused:
+            startWatch?.cancel(); startWatch = nil
             if advancingPreparation && wantsPlayback {
                 // EOF and its paused KVO can arrive in either order. The pending
                 // Next still owns transport and its finite background lease.
@@ -968,6 +1101,8 @@ typealias MusicTrack = TVCore.MusicTrack
     }
 
     private func removeItemObservers() {
+        startWatch?.cancel(); startWatch = nil
+        itemHasBeenReady = false
         seekRevision = UUID(); seekingTo = nil; timelineRevision = UUID()
         lyricsTask?.cancel(); lyricsTask = nil
         lyrics = nil; lyricsFor = nil; lyricsLoading = false
@@ -996,6 +1131,27 @@ typealias MusicTrack = TVCore.MusicTrack
         } else {
             nextPreparationAt = Date().addingTimeInterval(5)
         }
+    }
+
+    /// Source ordering/version changes invalidate the already-resolved next item.
+    func sourcesChanged() {
+        cache = MusicStreamCache()
+        refreshPreparation()
+    }
+
+    /// Read all values before assigning properties whose observers persist the complete preference set.
+    func reloadPlaybackPreferencesAfterBackup() {
+        let restored = MusicPreferences.load()
+        let restoredVolume = UserDefaults.standard.object(forKey: "musicVolume") == nil ? 1 : UserDefaults.standard.double(forKey: "musicVolume")
+        preferences = restored
+        volume = restoredVolume
+        playbackMode = MusicPlaybackMode.load(modeDefaults)
+        repeatMode = MusicRepeatMode(rawValue: modeDefaults.string(forKey: "musicRepeat") ?? "") ?? .off
+        #if os(iOS)
+        repeatMode = playbackMode == .repeatOne ? .one : playbackMode == .random ? .all : .off
+        shuffled = playbackMode == .random
+        #endif
+        sourcesChanged()
     }
 
     private func refreshPreparation() {
@@ -1053,7 +1209,10 @@ typealias MusicTrack = TVCore.MusicTrack
                       self.phase == .playing || self.phase == .loading || self.advancingPreparation else { return }
                 let stream = selection.stream
                 guard stream.expiresAt.map({ $0.timeIntervalSinceNow > 30 }) ?? true else { return }
-                let asset = AVURLAsset(url: stream.url, options: stream.headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": stream.headers])
+                // This asset is reused on adoption, so it needs the same precise
+                // seek behavior as a directly opened or resumed song.
+                let asset = AVURLAsset(url: stream.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true,
+                                                               "AVURLAssetHTTPHeaderFieldsKey": stream.headers])
                 let item = AVPlayerItem(asset: asset)
                 item.preferredForwardBufferDuration = 15
                 guard self.player.canInsert(item, after: current) else { return }
@@ -1078,7 +1237,7 @@ typealias MusicTrack = TVCore.MusicTrack
         preparationID = UUID()
         intendedNextQueue = nil; preparationAttempts = 0; nextPreparationAt = .distantPast
         player.actionAtItemEnd = .pause
-        task?.cancel(); startWatch?.cancel(); lyricsTask?.cancel()
+        task?.cancel(); startWatch?.cancel(); startWatch = nil; lyricsTask?.cancel()
         let run = UUID(); generation = run
         queue = next.queue
         synchronizePlaybackMode()
@@ -1117,6 +1276,7 @@ typealias MusicTrack = TVCore.MusicTrack
             // Explicit pause already cancels its fade. A live fade still owns
             // the original play request even while the native item is buffering.
             wantsPlayback = true
+            watchForStall()
         }
         updateAutomaticAdvance()
     }
@@ -1168,11 +1328,65 @@ typealias MusicTrack = TVCore.MusicTrack
     }
     #endif
 
-    private func activateAudioSession() {
+    @discardableResult private func activateAudioSession() -> Bool {
         #if !os(macOS)
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-        try? AVAudioSession.sharedInstance().setActive(true)
+        do {
+            let session = AVAudioSession.sharedInstance()
+            if session.category != .playback || session.mode != .default || !session.categoryOptions.isEmpty {
+                try session.setCategory(.playback, mode: .default)
+            }
+            try session.setActive(true)
+        } catch {
+            let failure = error as NSError
+            Diagnostics.shared.record(.warning, "music", "audio session activation failed \(failure.domain) \(failure.code)")
+            return false
+        }
         #endif
+        return true
+    }
+
+    private func acceptAudioForPlaybackRequest() -> Bool {
+        // Acquire output while the old item still owns transport. A remote
+        // command can arrive after suspension without an interruption notice.
+        guard activateAudioSession() else { return false }
+        if audioInterrupted {
+            audioInterrupted = false
+            interruptionResumeGeneration = nil
+            interruptionNextQueue = nil
+        }
+        return true
+    }
+
+    /// A resolver can finish while AVPlayer is interrupted. Pause the request's
+    /// intent as well as its current item, and only resume the same generation
+    /// when both the system and the listener still permit it.
+    private func handleAudioInterruption(began: Bool, shouldResume: Bool) {
+        if began {
+            guard !audioInterrupted else { return }
+            audioInterrupted = true
+            // AVPlayer's paused KVO can arrive before this notification. The
+            // listener's intent survives that native pause, while manual pause
+            // and a fired sleep timer have already withdrawn it.
+            let resume = wantsPlayback && track != nil
+            let pendingNext = advancingPreparation ? intendedNextQueue : nil
+            pause()
+            interruptionResumeGeneration = resume ? generation : nil
+            interruptionNextQueue = resume ? pendingNext : nil
+        } else {
+            guard audioInterrupted else { return }
+            audioInterrupted = false
+            let resume = interruptionResumeGeneration == generation && shouldResume
+            let pendingNext = interruptionNextQueue
+            interruptionResumeGeneration = nil
+            interruptionNextQueue = nil
+            if resume, phase == .paused {
+                if let pendingNext {
+                    queue = pendingNext
+                    synchronizePlaybackMode()
+                    loadCurrent(at: nil)
+                } else { toggle() }
+            }
+        }
     }
 }
 

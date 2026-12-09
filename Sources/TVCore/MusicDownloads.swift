@@ -166,6 +166,29 @@ public struct MusicDownloadedCollection: Codable, Identifiable, Hashable, Sendab
         save(); schedule()
     }
 
+    /// Wait for old transfers to stop before a backup replaces any media/index files.
+    public func prepareForBackupRestore() async {
+        let tasks = running.values.map(\.task), previousTicker = ticker
+        tick()
+        for task in tasks { task.cancel() }
+        running.removeAll()
+        previousTicker?.cancel(); ticker = nil
+        await previousTicker?.value
+        for task in tasks { await task.value }
+        save(); saveCollections()
+    }
+
+    public func reloadAfterBackup() async {
+        let tasks = running.values.map(\.task), previousTicker = ticker
+        for task in tasks { task.cancel() }
+        running.removeAll(); previousTicker?.cancel(); ticker = nil
+        await previousTicker?.value
+        for task in tasks { await task.value }
+        items = []; collections = []; load()
+        for index in items.indices where items[index].status == .queued || items[index].isActive { items[index].status = .paused }
+        save(); saveCollections()
+    }
+
     /// Puts every failed song back in the queue.
     public func retryFailed() {
         for item in items where item.status == .failed { update(item.id) { $0.status = .queued; $0.failure = nil } }
@@ -196,6 +219,7 @@ public struct MusicDownloadedCollection: Codable, Identifiable, Hashable, Sendab
             ticker = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled else { return }
                     self?.tick()
                 }
             }
@@ -215,9 +239,11 @@ public struct MusicDownloadedCollection: Codable, Identifiable, Hashable, Sendab
         let task = Task { [weak self] in
             do {
                 let media = try await transfer.run()
+                try Task.checkCancellation()
                 // Lyrics and the cover are extras: the song is saved without them if they fail.
                 let platform = self?.item(id: id)?.candidate?.platform
                 if let lyrics = await MusicLyricsLoader().lyrics(for: track, playing: platform), let data = try? JSONEncoder().encode(lyrics) {
+                    try Task.checkCancellation()
                     try? data.write(to: folder.appending(path: "lyrics.json"), options: .atomic)
                 }
                 await Self.saveArtwork(track.artwork)

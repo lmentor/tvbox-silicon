@@ -14,7 +14,7 @@ import time
 root = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--check', action='store_true', help='Check prepared dependencies and print the build command.')
-parser.add_argument('--build-number', type=int, help='Override the project build number or latest build number plus one.')
+parser.add_argument('--build-number', type=int, help='Override the default latest build number plus one.')
 parser.add_argument('--jobs', type=int, help='Parallel build operations (default: physical cores, capped by available RAM and 8).')
 args = parser.parse_args()
 if args.jobs is not None and not 1 <= args.jobs <= 32:
@@ -36,9 +36,8 @@ if host_arch not in ('arm64', 'x86_64'):
 excluded_host_arch = 'arm64' if host_arch == 'x86_64' else 'x86_64'
 latest = root / 'artifacts/latest/ipa-delivery.json'
 previous = json.loads(latest.read_text()) if latest.exists() else None
-project = json.loads((root / 'project.yml').read_text())
-default_number = int(previous['build']) + 1 if previous else int(project['settings']['base']['CURRENT_PROJECT_VERSION'])
-number = args.build_number if args.build_number is not None else default_number
+project_build = int(json.loads((root / 'project.yml').read_text())['settings']['base']['CURRENT_PROJECT_VERSION'])
+number = args.build_number if args.build_number is not None else (int(previous['build']) + 1 if previous else project_build)
 if number < 1:
     parser.error('--build-number must be positive')
 required = [
@@ -92,6 +91,7 @@ native_env = dict(os.environ, TVBOX_FFMPEG_SLICES='ios',
                   TVBOX_FFMPEG_CACHE=str(root / 'build/FFmpeg/cache'))
 subprocess.run(['bash', str(root / 'Scripts/build-ios-disc.sh')], cwd=root, env=native_env, check=True)
 subprocess.run(['bash', str(root / 'Scripts/build-apple-ffmpeg.sh')], cwd=root, env=native_env, check=True)
+subprocess.run(['bash', str(root / 'Scripts/build-ios-libass.sh')], cwd=root, check=True)
 subprocess.run([sys.executable, str(root / 'Scripts/prepare-ios-asr.py')], cwd=root, check=True)
 subprocess.run([sys.executable, str(root / 'Scripts/generate-ios-project.py')], cwd=root, check=True)
 if out.is_symlink():
@@ -105,7 +105,7 @@ snapshot = {p: hashlib.sha256((root / p).read_bytes()).hexdigest()
             for p in sorted(set(paths)) if p and (root / p).is_file()}
 (out / 'source-sha256-before.json').write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + '\n')
 native_inputs = {}
-for directory in ['build/FFmpeg/FFmpeg.xcframework', 'Vendor/DiscNative/DiscNative.xcframework',
+for directory in ['build/FFmpeg/FFmpeg.xcframework', 'Vendor/DiscNative/DiscNative.xcframework', 'Vendor/LibASS/LibASS.xcframework',
                   'Vendor/NativeASR/TVASR.xcframework']:
     for path in sorted((root / directory).rglob('*')):
         if path.is_file():

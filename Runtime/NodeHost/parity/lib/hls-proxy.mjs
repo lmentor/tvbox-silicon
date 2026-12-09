@@ -8,6 +8,10 @@ import { fetchScopedMedia, scopedMediaHeaders } from './media-cache.mjs';
 import { ForwardMediaReader } from './forward-media.mjs';
 
 const httpUrl = value => typeof value === 'string' && /^https?:\/\//i.test(value);
+function overlaps(part, read) {
+  return part?.cached === read.cached && (!part.range || !read.range
+    || part.range[0] < read.range[1] && read.range[0] < part.range[1]);
+}
 function isHls(quality, inferProxy) {
   if (quality.format === 'm3u8' || /\.m3u8(?:[?#]|$)/i.test(quality.url)) return true;
   if (!inferProxy || quality.format) return false;
@@ -75,7 +79,8 @@ export class HlsProxy {
       if ((!enabled && !forceProxy) || !httpUrl(quality.url) || (!scopeIPTVHeaders && !sniffInput && !isHls(quality, !session.parse))) return quality;
       const token = randomBytes(24).toString('hex');
       const context = { token, sessionId: session.id, headers: normalizeHeaders(quality.headers),
-        resources: new Map(), windows: new Map(), controller: new AbortController(), enabled, scopeIPTVHeaders, sniffInput,
+        resources: new Map(), windows: new Map(), foregroundReads: new Set(), controller: new AbortController(), enabled, scopeIPTVHeaders, sniffInput,
+        renewableLive: session.isLive === true || session.request?.isLive === true,
         live: session.isLive === true || session.request?.isLive === true };
       if (mediaCache && cacheOwner && !context.live) Object.assign(context, { mediaCache, cacheOwner });
       this.contexts.set(token, context);
@@ -104,6 +109,61 @@ export class HlsProxy {
     return resource ? { context, resource, id: match[2] } : null;
   }
 
+  liveRenewal(sessionId, address, expectedURL) {
+    const found = this.lookup(address);
+    if (!found || found.context.sessionId !== sessionId || !found.context.renewableLive
+      || found.context.controller.signal.aborted || !found.resource.directLiveMedia
+      || found.resource.url !== expectedURL) return null;
+    return found;
+  }
+
+  async renewLive(sessionId, address, expectedURL, upstreamURL, headers, signal) {
+    const found = this.liveRenewal(sessionId, address, expectedURL);
+    if (!found) return false;
+    const { context, resource } = found;
+    let previous, next;
+    try { previous = new URL(expectedURL); next = new URL(upstreamURL); } catch { return false; }
+    if (!httpUrl(upstreamURL) || next.origin !== previous.origin || next.pathname !== previous.pathname
+      || next.username || next.password || next.hash) return false;
+    // Only authentication fields may rotate. Room, bitrate, client type and
+    // every other source parameter retain their exact identity.
+    const signature = /^(?:wsSecret|wsTime|seqid|u|uid|token|sign|signature|expires?|timestamp|ts|nonce|auth_key|auth)$/i;
+    const identity = url => [...url.searchParams].filter(([key]) => !signature.test(key))
+      .sort(([a, x], [b, y]) => a.localeCompare(b) || x.localeCompare(y));
+    if (JSON.stringify(identity(previous)) !== JSON.stringify(identity(next))) return false;
+    let upstream;
+    try {
+      const abort = AbortSignal.any([context.controller.signal, ...(signal ? [signal] : [])]);
+      const normalized = normalizeHeaders(headers);
+      upstream = await this.fetch(context, { url: upstreamURL }, {
+        headers: { ...normalized, 'accept-encoding': 'identity' }, signal: abort,
+        timeoutMs: Math.min(this.timeoutMs, 10_000), method: 'GET',
+      });
+      if (!upstream.response.ok || !upstream.response.body) return false;
+      const chunks = []; let count = 0;
+      for await (const bytes of upstream.response.body) {
+        count += bytes.length;
+        if (count > this.maxPlaylistBytes) return false;
+        chunks.push(Buffer.from(bytes));
+      }
+      const playlist = Buffer.concat(chunks).toString('utf8');
+      if (!this.directLiveMedia(playlist) || abort.aborted
+        || this.liveRenewal(sessionId, address, expectedURL)?.resource !== resource) return false;
+      // Do not abort or replace the context: acquired segments and native HLS
+      // input keep their local URLs and complete with their original headers.
+      resource.url = upstreamURL; resource.headers = normalized;
+      context.headers = normalized;
+      return true;
+    } catch { return false; }
+    finally { upstream?.controller?.abort(); await upstream?.response.body?.cancel().catch(() => {}); upstream?.release(); }
+  }
+
+  directLiveMedia(playlist) {
+    return playlist.trimStart().startsWith('#EXTM3U') && /^#EXTINF:/m.test(playlist)
+      && !/^#EXT-X-(?:ENDLIST\r?$|(?:STREAM-INF|I-FRAME-STREAM-INF|MEDIA|DEFINE):)/m.test(playlist)
+      && !playlist.includes('{$');
+  }
+
   rewrite(context, resource, original, sourceUrl, scopedHeaders = context.headers) {
     const collected = new Set();
     const cleaned = cleanHlsPlaylist(original, sourceUrl, {
@@ -114,19 +174,14 @@ export class HlsProxy {
           : context.live || context.scopeIPTVHeaders ? scopedLiveHeaders(scopedHeaders, sourceUrl, target) : context.headers),
     });
     const live = /^#EXTINF:/m.test(original) && !/^#EXT-X-ENDLIST/m.test(original);
+    resource.directLiveMedia = context.live && this.directLiveMedia(original);
     const id = [...context.resources].find(([, item]) => item === resource)?.[0];
     this.retainPlaylist(context, id, collected, live);
     const timeline = context.mediaCache && !live ? hlsCacheTimeline(cleaned.content, sourceUrl) : null;
     // Resolve local route identities once, while rewriting the manifest. The
     // per-second statistics call only checks the small acquired byte ranges.
-    const resolve = entries => entries?.map(entry => ({ ...entry,
+    resource.cacheTimeline = timeline?.map(entry => ({ ...entry,
       parts: entry.parts.map(part => ({ cached: this.lookup(part.url)?.resource.cachedMedia, range: part.range })) })) ?? null;
-    resource.cacheTimeline = resolve(timeline);
-    // Discontinuities invalidate a simple media-time mapping but not the
-    // ordered finite segment list. Remove only those markers for scheduling;
-    // never publish this synthetic continuous timeline as cachedTimeRanges.
-    resource.prefetchTimeline = resource.cacheTimeline || (context.mediaCache && !live
-      ? resolve(hlsCacheTimeline(cleaned.content.replace(/^#EXT-X-DISCONTINUITY\r?\n/gm, ''), sourceUrl)) : null);
     return cleaned.content;
   }
 
@@ -199,8 +254,8 @@ export class HlsProxy {
     const position = match ? Number(match[1]) : null;
     const choices = [];
     for (const playlist of context.resources.values()) {
-      if (!playlist.prefetchTimeline) continue;
-      const index = playlist.prefetchTimeline.findIndex(entry => {
+      if (!playlist.cacheTimeline) continue;
+      const index = playlist.cacheTimeline.findIndex(entry => {
         const media = entry.parts[0];
         return media?.cached === resource.cachedMedia && (!media.range || position !== null
           && position >= media.range[0] && position < media.range[1]);
@@ -209,7 +264,18 @@ export class HlsProxy {
     }
     if (choices.length !== 1) return null;
     const selection = choices[0];
+    const previous = this.selections.get(context.sessionId);
+    const worker = this.prefetches.get(context.sessionId);
+    const media = selection.playlist.cacheTimeline[selection.index].parts[0];
+    const total = media.cached.meta?.total;
     this.selections.set(context.sessionId, selection);
+    if (worker?.acquiring && previous?.context === context && previous.playlist === selection.playlist
+      && selection.index === previous.index + 1 && !media.range && !overlaps(worker.acquiring, media)
+      && Number.isSafeInteger(total) && total > 0 && context.mediaCache.covers(media.cached, 0, total - 1)) {
+      // A cached foreground segment can play while the next independent
+      // upstream request finishes. Rebase the disk window after that request.
+      return selection;
+    }
     // Drain a partially acquired future segment before the foreground opens
     // it. The normal transfer path reuses complete bytes/validated prefixes;
     // there is never a competing speculative Range on that resource.
@@ -222,7 +288,7 @@ export class HlsProxy {
     const cache = context.mediaCache, owner = context.cacheOwner, id = context.sessionId;
     const draining = this.prefetchDrains.get(id);
     if (draining) { void draining.then(() => this.startPrefetch(selection)).catch(() => {}); return; }
-    if (this.selections.get(id) !== selection || this.prefetches.has(id) || context.controller.signal.aborted
+    if (!selection.foregroundAccepted || owner?.thermallyLimited || this.selections.get(id) !== selection || this.prefetches.has(id) || context.controller.signal.aborted
       || !cache || !owner?.enabled || owner.closed || context.live || context.separateRenditions) return;
     const state = { cache, owner, selection, controller: new AbortController(), readers: [], leases: [], revision: owner.cacheRevision };
     this.prefetches.set(id, state);
@@ -232,12 +298,14 @@ export class HlsProxy {
       // Include the current entry's key/map (the demuxer may request them in
       // either order), then continue strictly forward. A single worker and
       // pinned disk blocks share the existing 1–4 GiB forward-read budget.
-      for (let next = index; next < playlist.prefetchTimeline.length; next++) {
-        for (const part of playlist.prefetchTimeline[next].parts) {
+      for (let next = index; next < playlist.cacheTimeline.length; next++) {
+        for (const part of playlist.cacheTimeline[next].parts) {
           signal.throwIfAborted();
           if (!owner.enabled || owner.closed || owner.cacheRevision !== state.revision) return;
           const resource = part.cached;
           if (!resource || resource.owner !== owner) return;
+          await cache.restoreParked(resource);
+          signal.throwIfAborted();
           const start = part.range?.[0] ?? 0, end = part.range?.[1] ?? resource.meta?.total;
           if (Number.isSafeInteger(end) && end > start && cache.covers(resource, start, end - 1)) {
             // Advancing playback unpins the old window. Protect the nearest
@@ -257,11 +325,22 @@ export class HlsProxy {
           await cache.reserveForward(owner, reserve, signal, () => false, state.revision);
           owner.forwardBytes = Math.max(0, owner.forwardBytes - reserve); cache.wakeForward();
           signal.throwIfAborted();
+          // A demuxer can read media, keys and maps concurrently. Only its
+          // actual byte span conflicts; another segment of the same file can
+          // fill the disk window while this request is still open.
+          const read = [...context.foregroundReads].find(read => overlaps(part, read));
+          if (read) {
+            const partialForeground = read.range && Number.isFinite(read.range[1])
+              && (!part.range || read.range[0] > part.range[0] || read.range[1] < part.range[1]);
+            if (part !== playlist.cacheTimeline[index].parts[0] || partialForeground) read.deferred = selection;
+            continue;
+          }
+          state.acquiring = part;
           let upstream;
           try {
             upstream = await cache.open(resource, 'GET', part.range ? `bytes=${start}-${end - 1}` : 'bytes=0-', '', signal);
             signal.throwIfAborted();
-            const meta = cache.accept(resource, upstream.response);
+            const meta = cache.accept(resource, upstream.response, upstream.url);
             if (!meta || !upstream.response.ok || meta.start !== start
               || part.range && (upstream.response.status !== 206 || meta.end !== end - 1)) return;
             const reader = new ForwardMediaReader(cache, resource, upstream, meta, signal, { background: true });
@@ -269,8 +348,9 @@ export class HlsProxy {
             upstream = null; // The reader owns this response and its lease.
             await reader.finished;
             signal.throwIfAborted();
-            if (reader.error) return;
+            if (reader.error || this.selections.get(id) !== selection) return;
           } finally {
+            state.acquiring = null;
             upstream?.controller.abort();
             await upstream?.response.body?.cancel().catch(() => {});
             upstream?.releaseBudget?.();
@@ -285,6 +365,12 @@ export class HlsProxy {
         await Promise.allSettled(state.leases.splice(0).map(lease => cache.unpinCachedRange(lease)));
       }
     });
+    void state.work.then(async () => {
+      const latest = this.selections.get(id);
+      if (this.prefetches.get(id) !== state || !latest || latest === selection) return;
+      await this.stopPrefetch(id);
+      this.startPrefetch(latest);
+    }).catch(() => {});
   }
 
   register(context, url, playlist, collected, headers = context.headers) {
@@ -353,7 +439,7 @@ export class HlsProxy {
     // Follow that media route without sending the subscription's credentials
     // or custom headers to a different origin, including its later playlists.
     let url = resource.url, headers = Object.fromEntries(new Headers(options.headers));
-    const deadline = Date.now() + this.timeoutMs;
+    const deadline = Date.now() + Math.min(this.timeoutMs, options.timeoutMs || this.timeoutMs);
     for (let hop = 0; hop <= 5; hop++) {
       const upstream = await fetchResponse(url, { ...options, headers,
         timeoutMs: Math.max(1, deadline - Date.now()), followRedirect: false });
@@ -434,23 +520,59 @@ export class HlsProxy {
     const onClose = () => { if (!response.writableEnded) disconnected.abort(); };
     response.once('close', onClose);
     const signal = AbortSignal.any([context.controller.signal, disconnected.signal]);
+    const revision = context.cacheOwner?.cacheRevision;
     let release, suppliedDeadline, abortSupplied;
     try {
       const preview = url.searchParams.get('cacheOnly') === '1';
-      if (preview && (!context.mediaCache || context.live || context.cacheOwner?.closed)) {
+      if (preview && (!context.cacheOwner?.enabled || context.live || context.cacheOwner.closed)) {
         response.writeHead(504, { 'Cache-Control': 'no-store' }).end(); return true;
       }
-      if (resource.cachedMedia && context.mediaCache && !context.live) {
+      if (resource.cachedMedia && context.cacheOwner?.enabled && !context.live) {
         if (preview) {
           await context.mediaCache.preview(resource.cachedMedia, request, response); return true;
         }
-        const selection = await this.selectMedia(context, resource, request);
-        await context.mediaCache.transfer(resource.cachedMedia.owner, resource.cachedMedia, {}, request, response, signal);
-        if (selection && response.writableFinished && response.statusCode >= 200 && response.statusCode < 300)
-          this.startPrefetch(selection);
+        let selection;
+        const read = request.method === 'GET' ? { cached: resource.cachedMedia } : null;
+        if (read) context.foregroundReads.add(read);
+        const resume = () => {
+          const selected = this.selections.get(context.sessionId);
+          if (selected) this.startPrefetch(selected);
+        };
+        const accepted = () => {
+          if (response.statusCode < 200 || response.statusCode >= 300) return;
+          const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range || '');
+          if (response.statusCode === 206 && range) {
+            const start = Number(range[1]), end = range[2] ? Number(range[2]) + 1 : Infinity;
+            if (Number.isSafeInteger(start) && end > start) read.range = [start, end];
+          }
+          if (selection) selection.foregroundAccepted = true;
+          resume();
+        };
+        try {
+          selection = await this.selectMedia(context, resource, request);
+          if (!selection && read) {
+            // A key/map request does not select a new variant. Give it the
+            // same foreground handoff if a worker already owns its resource.
+            if (overlaps(this.prefetches.get(context.sessionId)?.acquiring, read))
+              await this.stopPrefetch(context.sessionId);
+            else await this.prefetchDrains.get(context.sessionId);
+          }
+          // FFmpeg can hold a partially read segment while its packet queue is
+          // full, then close it on seek. The disk window must advance meanwhile.
+          if (read) response.once('pipe', accepted);
+          await context.mediaCache.transfer(resource.cachedMedia.owner, resource.cachedMedia, {}, request, response, signal);
+        } finally {
+          if (read) {
+            response.off('pipe', accepted);
+            context.foregroundReads.delete(read);
+            if (read.deferred && this.selections.get(context.sessionId) === read.deferred)
+              await this.stopPrefetch(context.sessionId);
+            resume();
+          }
+        }
         return true;
       }
-      if (resource.snapshot) {
+      if (resource.snapshot && context.cacheOwner?.enabled && resource.snapshot.revision === revision) {
         const snapshot = resource.snapshot;
         let content = this.rewrite(context, resource, snapshot.content, snapshot.url, snapshot.headers);
         if (preview) content = this.cacheOnlyPlaylist(content);
@@ -547,14 +669,14 @@ export class HlsProxy {
           context.live = true;
           if (context.cacheOwner) context.cacheOwner.nativeFallback = true;
         }
-        if (context.mediaCache && !context.live) {
+        if (context.cacheOwner?.enabled && context.cacheOwner.cacheRevision === revision && !context.live) {
           // Keep only acquired finite playlists, bounded by the same memory cap
           // as a playlist read. Media blocks remain on disk, never in snapshots.
           const size = Buffer.byteLength(original);
           const before = resource.snapshot?.bytes || 0;
           if ((context.snapshotBytes || 0) - before + size <= this.maxPlaylistBytes) {
             context.snapshotBytes = (context.snapshotBytes || 0) - before + size;
-            resource.snapshot = { content: original, url: upstream.url, headers: upstream.scopedHeaders, bytes: size };
+            resource.snapshot = { content: original, url: upstream.url, headers: upstream.scopedHeaders, bytes: size, revision };
           }
         }
         const bytes = Buffer.from(this.rewrite(context, resource, original, upstream.url, upstream.scopedHeaders));

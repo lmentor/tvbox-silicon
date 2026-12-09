@@ -25,6 +25,7 @@ public final class DiscCancellation: @unchecked Sendable {
 public enum DiscError: Error, Equatable, LocalizedError, Sendable {
     case invalidRange, invalidURL, cancelled, timeout, network, http(Int), malformedRange, resourceChanged, readLimit
     case remoteDirectory, libraryUnavailable, invalidDisc, noTitles, playlistNotFound(Int), closed, activeStreams, registration(Int32)
+    case invalidDVD, playableStream(isHLS: Bool)
     case menuUnavailable, menuJavaUnavailable, menuInputUnavailable, menuReadFailed, encryptedDisc
     public var errorDescription: String? {
         switch self {
@@ -33,6 +34,7 @@ public enum DiscError: Error, Equatable, LocalizedError, Sendable {
         case .cancelled: return "原盘读取已取消。"
         case .timeout: return "原盘线路读取超时，请重试或切换线路。"
         case .network: return "原盘线路连接失败，请重试或切换线路。"
+        case .http(403): return "网盘或线路拒绝读取原盘（HTTP 403），请检查资源访问权限或切换线路。"
         case .http(412): return "原盘线路返回 HTTP 412，请切换到快传或代理线路。"
         case .http(let code) where code == 408 || code == 429 || (500...599).contains(code):
             return "原盘线路暂时无法读取（HTTP \(code)），重试后仍未恢复，请稍后重试或切换线路。"
@@ -42,6 +44,8 @@ public enum DiscError: Error, Equatable, LocalizedError, Sendable {
         case .readLimit: return "原盘诊断已达到读取字节上限。"
         case .remoteDirectory: return "远程 BDMV 需要完整目录访问，请选择 ISO 镜像或本地 BDMV 目录。"
         case .libraryUnavailable: return "蓝光读取组件不可用，请重新编译完整的映匣程序包。"
+        case .playableStream: return "来源已返回可直接播放的媒体流。"
+        case .invalidDVD: return "DVD 原盘的 UDF 或 VOB 标题组无法读取；仅支持未加密 DVD 的正片标题组。"
         case .invalidDisc: return "未找到可读取的蓝光原盘，请确认包含完整 BDMV 目录。"
         case .noTitles: return "原盘中没有可播放的影片标题，或需要交互式盘面菜单。"
         case .playlistNotFound(let number): return "原盘中没有标题 \(number)，请从默认标题重新播放。"
@@ -57,6 +61,31 @@ public enum DiscError: Error, Equatable, LocalizedError, Sendable {
     }
 }
 
+enum DiscInputRecognition {
+    static let prefixSize = 1024
+
+    static func isHLS(_ bytes: Data) -> Bool {
+        var prefix = bytes.prefix(prefixSize)
+        if prefix.starts(with: [0xef, 0xbb, 0xbf]) { prefix = prefix.dropFirst(3) }
+        let line = prefix.drop { $0 == 9 || $0 == 10 || $0 == 13 || $0 == 32 }
+        let magic = "#EXTM3U".utf8
+        guard line.starts(with: magic), let end = line.dropFirst(magic.count).first else { return false }
+        return end == 10 || end == 13
+    }
+
+    static func isPlayable(_ bytes: Data) -> Bool {
+        let prefix = Array(bytes.prefix(prefixSize))
+        let text = String(decoding: prefix, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if isHLS(bytes) || text.hasPrefix("<MPD") || text.hasPrefix("<?xml") && text.contains("<MPD") { return true }
+        if prefix.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) || prefix.starts(with: [0, 0, 1, 0xba]) ||
+            prefix.starts(with: [0x46, 0x4c, 0x56, 1]) || prefix.dropFirst(4).starts(with: "ftyp".utf8) { return true }
+        // Three transport packets distinguish a TS/M2TS stream from an arbitrary ISO sector.
+        return [(0, 188), (4, 192)].contains { first, stride in
+            prefix.count > first + 2 * stride && (0...2).allSatisfy { prefix[first + $0 * stride] == 0x47 }
+        }
+    }
+}
+
 /// Synchronous, serialized reads for libbluray's worker-thread callbacks. Never call on the main thread.
 /// URLSession response delegates validate headers before accepting any body bytes (including a full-file 200).
 public final class HttpRangeDiscSource: @unchecked Sendable {
@@ -64,7 +93,7 @@ public final class HttpRangeDiscSource: @unchecked Sendable {
     public static let maxPages = 64
     // Keep small random metadata reads, but amortize HTTP/CDN latency across
     // contiguous movie data without adding parallel upstream connections.
-    private static let readAheadPages = 16
+    private static let initialReadAheadPages = 16
     private let io = NSLock(), state = NSLock()
     private let url: URL, headers: [String: String], configuration: URLSessionConfiguration
     private let transport: DiscRangeTransport
@@ -75,7 +104,24 @@ public final class HttpRangeDiscSource: @unchecked Sendable {
     private var pendingPages: [Int64: DiscPageRead] = [:]
     private var lastReadEnd: Int64?
     private var sequentialBytes = 0
+    private var lastForwardSectorGap: Int64?
+    private var titleBytesPerSecond: Double = 0
+    private var windowPages = initialReadAheadPages
+    private var canGrowWindow = true
+    private var pageArrivalBudget: TimeInterval = 1
     private var readAheadSuspended = false
+    // Only transient transport/server failures may probe again. A successful
+    // small demand proves the source is usable, not that a large Range is safe.
+    private struct ReadAheadRecovery {
+        var retryAt: TimeInterval
+        var failures: Int
+        var successfulDemands = 0
+        var probing = false
+    }
+    private var readAheadRecovery: ReadAheadRecovery?
+    private let diagnosticID = String(UUID().uuidString.prefix(8))
+    private var diagnosticCount = 0
+    private var nextDiagnosticTime: TimeInterval = 0
     private var pages: [Int64: Data] = [:], lru: [Int64] = []
     private var fileLength: Int64?, validator: String?, validatorHeader: String?
     // Validators are scoped to a resource URI, not interchangeable across CDN targets.
@@ -87,7 +133,10 @@ public final class HttpRangeDiscSource: @unchecked Sendable {
     public var downloadedBytes: Int64 { state.lock(); defer { state.unlock() }; return received }
     public var cachedPages: Int { io.lock(); defer { io.unlock() }; return pages.count }
 
-    public init(url: URL, headers: [String: String] = [:], configuration: URLSessionConfiguration = .ephemeral, maximumDownloadedBytes: Int64? = nil) throws {
+    private let recognizeStream: Bool
+
+    public init(url: URL, headers: [String: String] = [:], configuration: URLSessionConfiguration = .ephemeral, maximumDownloadedBytes: Int64? = nil, recognizeStream: Bool = false) throws {
+        self.recognizeStream = recognizeStream
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil, url.user == nil, url.password == nil else { throw DiscError.invalidURL }
         if let maximumDownloadedBytes, maximumDownloadedBytes < 0 { throw DiscError.invalidRange }
         let forbidden = Set(["range", "if-range", "accept-encoding", "host", "connection", "content-length", "transfer-encoding"])
@@ -117,6 +166,10 @@ public final class HttpRangeDiscSource: @unchecked Sendable {
         requests.forEach { $0.cancel() }
         transport.close()
     }
+    func selectedTitle(size: Int64, duration: TimeInterval) {
+        io.lock(); defer { io.unlock() }
+        titleBytesPerSecond = size > 0 && duration.isFinite && duration > 0 ? Double(size) / duration : 0
+    }
     private func checkCancelled() throws {
         state.lock(); let value = stopped; state.unlock(); if value { throw DiscError.cancelled }
     }
@@ -126,21 +179,45 @@ public final class HttpRangeDiscSource: @unchecked Sendable {
         try checkCancelled()
         try cancellation?.check()
         if lastReadEnd != offset {
-            // A seek abandons the old transfer, but complete validated blocks
-            // already downloaded by it remain useful for backward/repeated
-            // seeks. Atomically stop publication while taking those blocks;
-            // the incomplete response tail is never admitted to the LRU.
-            let ready = pendingPages.values.flatMap { $0.cancelAndTakeReady() }
-            pendingPages.removeAll()
-            sequentialBytes = 0
-            try cache(ready.sorted { $0.start < $1.start })
+            // libbluray can skip or revisit sectors while consuming the same
+            // window. Keep that response when the move costs at most one
+            // page of forward transfer; a distant seek must not wait for it.
+            let index = offset / Int64(Self.pageSize)
+            let distance = lastReadEnd.map { offset - $0 } ?? Int64.max
+            // Some title extents consume 6 KiB then skip one 2 KiB UDF sector.
+            // Count bytes actually requested, never the gaps. A sparse metadata scan
+            // or a backward/large jump starts a fresh locality sample.
+            let sectorGap = distance > 0 && distance <= min(2048, Int64(count))
+            let sustained = sectorGap && sequentialBytes >= Self.pageSize && lastForwardSectorGap.map {
+                offset >= $0 && offset - $0 <= Int64(Self.pageSize)
+            } == true
+            lastForwardSectorGap = sectorGap ? offset : nil
+            let local = abs(distance) <= Int64(Self.pageSize) ? pendingPages.values.first { job in
+                job.speculative && (!job.recoveryProbe || sustained) &&
+                    (job.contains(index) || job.index == index + 1 && pages[index] != nil)
+            } : nil
+            if let local {
+                // A cached sector may satisfy this call. Bound the wait when
+                // the first uncached page is actually demanded.
+                local.nextDemand = sustained ? .sectorRun : .seek
+            } else {
+                abandonRecoveryProbe()
+                let ready = pendingPages.values.flatMap { $0.cancelAndTakeReady() }
+                pendingPages.removeAll()
+                try cache(ready.sorted { $0.start < $1.start })
+            }
+            if !sectorGap && (local == nil || distance < 0) {
+                sequentialBytes = 0
+                windowPages = Self.initialReadAheadPages
+            }
         }
         sequentialBytes = min(Self.pageSize * 2, sequentialBytes + count)
         // Metadata probes jump around the ISO. Start speculative reads only
         // after sustained sequential access, and keep diagnostic byte caps exact.
-        let streaming = maximumDownloadedBytes == nil && sequentialBytes >= Self.pageSize
+        var streaming = maximumDownloadedBytes == nil && sequentialBytes >= Self.pageSize
         defer {
             if cancellation?.isCancelled == true {
+                abandonRecoveryProbe()
                 pendingPages.values.forEach { $0.cancel() }; pendingPages.removeAll(); lastReadEnd = nil
             }
         }
@@ -154,6 +231,22 @@ public final class HttpRangeDiscSource: @unchecked Sendable {
             if let cached = pages[index] { bytes = cached }
             else {
                 var job = pageJob(index)
+                if let demand = job.nextDemand {
+                    job.nextDemand = nil
+                    // A recurring one-sector skip belongs to the movie read. Give its
+                    // response two measured page latencies, including time to first byte.
+                    // A genuine seek can immediately replace a silent speculative window.
+                    let allowance = demand == .sectorRun ? pageArrivalBudget : (downloadedBytes > job.downloadedAtStart ? 0.25 : 0)
+                    if let ready = job.abandonUnlessReady(index, within: allowance, cancellation: cancellation) {
+                        if demand == .sectorRun { suspendReadAhead(after: DiscError.timeout, job: job) }
+                        pendingPages.removeValue(forKey: job.index)
+                        sequentialBytes = 0
+                        streaming = false
+                        try cache(ready.sorted { $0.start < $1.start })
+                        try checkCancelled(); try cancellation?.check()
+                        job = pageJob(index)
+                    }
+                }
                 let batch: (pages: [DiscRangeResponse], complete: Bool)
                 do { batch = try job.value(index: index, cancellation: cancellation) }
                 catch {
@@ -164,12 +257,15 @@ public final class HttpRangeDiscSource: @unchecked Sendable {
                     if case .http(let code) = error as? DiscError {
                         transientHTTP = code == 408 || code == 429 || (500...599).contains(code)
                     } else { transientHTTP = false }
-                    guard connectionFailure || transientHTTP || job.speculative && Self.canRetrySerial(error) else {
+                    rangeDiagnostic("stage=range-failure code=\(Self.diagnosticCode(error)) speculative=\(job.speculative) probe=\(job.recoveryProbe) pages=\(job.pageCount) elapsed=\(ProcessInfo.processInfo.systemUptime - job.started)")
+                    let rejectedLargerRange = job.pageCount > Self.initialReadAheadPages &&
+                        (error is DiscRangeSizeLimit || (error as? DiscError) == .http(413) || (error as? DiscError) == .http(416))
+                    guard connectionFailure || transientHTTP || job.speculative && Self.canRetrySerial(error) || rejectedLargerRange else {
                         pendingPages.removeValue(forKey: job.index)
                         throw error
                     }
                     try checkCancelled(); try cancellation?.check()
-                    if job.speculative { readAheadSuspended = true }
+                    suspendReadAhead(after: error, job: job)
                     pendingPages.values.forEach { $0.cancel() }; pendingPages.removeAll()
                     if connectionFailure { transport.reconnect() }
                     // Cancellation releases client tasks before a cloud server
@@ -178,25 +274,41 @@ public final class HttpRangeDiscSource: @unchecked Sendable {
                     while Date() < retryAt { try checkCancelled(); try cancellation?.check(); Thread.sleep(forTimeInterval: 0.01) }
                     job = pageJob(index)
                     do { batch = try job.value(index: index, cancellation: cancellation) }
-                    catch { pendingPages.removeValue(forKey: job.index); throw error }
+                    catch {
+                        rangeDiagnostic("stage=serial-retry-failure code=\(Self.diagnosticCode(error)) pages=\(job.pageCount) elapsed=\(ProcessInfo.processInfo.systemUptime - job.started)")
+                        suspendReadAhead(after: error, job: job)
+                        pendingPages.removeValue(forKey: job.index); throw error
+                    }
                 }
                 if batch.complete { pendingPages.removeValue(forKey: job.index) }
                 try checkCancelled(); try cancellation?.check()
                 // A queued response must also match the identity established
                 // since it was created, before any bytes enter the cache.
                 try cache(batch.pages)
+                if batch.complete {
+                    if !job.speculative {
+                        pageArrivalBudget = min(8, max(0.25, 2 * (ProcessInfo.processInfo.systemUptime - job.started)))
+                    }
+                    if job.recoveryProbe {
+                        // All pages and the final response length/identity were
+                        // validated before returning to ordinary read-ahead.
+                        readAheadSuspended = false; readAheadRecovery = nil
+                        rangeDiagnostic("stage=recovered pages=\(job.pageCount)")
+                    } else if job.speculative {
+                        adaptWindow(after: job)
+                    } else if !job.speculative, let recovery = readAheadRecovery {
+                        readAheadRecovery?.successfulDemands = min(4, recovery.successfulDemands + 1)
+                    }
+                }
                 guard let requested = pages[index] else { throw DiscError.malformedRange }
                 bytes = requested
             }
-            if streaming && !readAheadSuspended, pendingPages.isEmpty, let length = fileLength {
+            if streaming, pendingPages.isEmpty, let length = fileLength {
                 // A subscription's returned proxy may already provide its own
                 // concurrency; signed direct lines may forbid it. Fetch one
                 // contiguous window on one connection, keeping the next window
                 // in flight while the current cached pages are consumed.
-                let last = (length - 1) / Int64(Self.pageSize)
-                if let next = (1...Self.readAheadPages).map({ index + Int64($0) }).first(where: { $0 <= last && pages[$0] == nil }) {
-                    _ = pageJob(next, speculative: true)
-                }
+                startReadAhead(after: index, length: length)
             }
             lru.removeAll { $0 == index }; lru.append(index)
             let within = Int(position % Int64(Self.pageSize)), available = min(count - result.count, bytes.count - within)
@@ -231,11 +343,122 @@ public final class HttpRangeDiscSource: @unchecked Sendable {
         default: return false
         }
     }
-    private func pageJob(_ index: Int64, speculative: Bool = false) -> DiscPageRead {
-        if let job = pendingPages.values.first(where: { index >= $0.index && index - $0.index < Int64($0.pageCount) }) { return job }
+    private func suspendReadAhead(after error: Error, job: DiscPageRead) {
+        windowPages = Self.initialReadAheadPages
+        if job.pageCount > Self.initialReadAheadPages {
+            // This title already completed a normal window. Retry the current
+            // page, then keep using that proven size on this resource.
+            canGrowWindow = false
+            rangeDiagnostic("stage=normal-window code=\(Self.diagnosticCode(error))")
+            return
+        }
+        guard job.speculative || readAheadRecovery != nil else { return }
+        readAheadSuspended = true
+        let transient: Bool
+        switch error as? DiscError {
+        case .network, .timeout: transient = true
+        case .http(let code): transient = code == 408 || code == 429 || (500...599).contains(code)
+        default: transient = false
+        }
+        if transient {
+            let failures = min(5, (readAheadRecovery?.failures ?? 0) + 1)
+            let cooldown = min(30.0, 2 * Double(1 << (failures - 1)))
+            readAheadRecovery = ReadAheadRecovery(retryAt: ProcessInfo.processInfo.systemUptime + cooldown, failures: failures)
+            rangeDiagnostic("stage=suspended code=\(Self.diagnosticCode(error)) recoverable=true cooldown=\(cooldown)")
+        } else {
+            // Preserve the existing one-page compatibility fallback for 403.
+            // Invalid Range/identity errors never reach this retry path.
+            readAheadRecovery = nil
+            rangeDiagnostic("stage=suspended code=\(Self.diagnosticCode(error)) recoverable=false")
+        }
+    }
+    private func abandonRecoveryProbe() {
+        guard readAheadRecovery?.probing == true else { return }
+        readAheadRecovery?.probing = false
+        readAheadRecovery?.successfulDemands = 0
+        readAheadRecovery?.retryAt = ProcessInfo.processInfo.systemUptime + 2
+        rangeDiagnostic("stage=probe-cancelled")
+    }
+    private func adaptWindow(after job: DiscPageRead) {
+        let usual = Self.initialReadAheadPages
+        guard canGrowWindow, windowPages == usual, job.pageCount == usual, titleBytesPerSecond > 0,
+              let timing = job.deliveryTiming else { return }
+        // Separate the initial wait from the sustained cost of each validated
+        // page. Only grow when starting another request costs useful play time.
+        let pageTime = (timing.total - timing.firstPage) / Double(usual - 1)
+        let startup = timing.firstPage - pageTime
+        let playableSeconds = Double(usual * Self.pageSize) / titleBytesPerSecond
+        guard pageTime > 0, startup > pageTime, timing.total + startup >= playableSeconds else { return }
+        let budget = configuration.timeoutIntervalForResource - configuration.timeoutIntervalForRequest
+        for count in [Self.maxPages, usual * 2] where startup + Double(count) * pageTime <= budget {
+            windowPages = count
+            rangeDiagnostic("stage=larger-window pages=\(count) firstPage=\(timing.firstPage) total=\(timing.total)")
+            return
+        }
+    }
+    private func startReadAhead(after index: Int64, length: Int64) {
+        if readAheadSuspended {
+            guard let recovery = readAheadRecovery, !recovery.probing,
+                  recovery.successfulDemands >= 4,
+                  ProcessInfo.processInfo.systemUptime >= recovery.retryAt else { return }
+        }
+        let last = (length - 1) / Int64(Self.pageSize)
+        guard let next = (1...Self.initialReadAheadPages).lazy.map({ index + Int64($0) })
+            .first(where: { $0 <= last && pages[$0] == nil }) else { return }
+        if readAheadSuspended {
+            // A cached-page gap or EOF may leave only one page. That is not a
+            // larger Range probe and cannot establish read-ahead compatibility.
+            guard next < last, pages[next + 1] == nil else { return }
+            readAheadRecovery?.probing = true
+            rangeDiagnostic("stage=recovery-probe attempt=\(readAheadRecovery?.failures ?? 0) successfulDemands=\(readAheadRecovery?.successfulDemands ?? 0)")
+        }
+        _ = pageJob(next, speculative: true, recoveryProbe: readAheadSuspended, retainingFrom: index)
+    }
+    private static func diagnosticCode(_ error: Error) -> String {
+        if error is DiscRangeSizeLimit { return "short_prefix" }
+        switch error as? DiscError {
+        case .http(let code): return "http_\(code)"
+        case .network: return "network"
+        case .timeout: return "timeout"
+        case .cancelled: return "cancelled"
+        case .malformedRange: return "malformed_range"
+        case .resourceChanged: return "resource_changed"
+        case .readLimit: return "read_limit"
+        default: return "other"
+        }
+    }
+    private func rangeDiagnostic(_ message: String) {
+        // Called under io only. No source URL, headers or arbitrary error text.
+        // Bound repeated origin failures even during an hours-long playback.
+        let now = ProcessInfo.processInfo.systemUptime
+        guard diagnosticCount < 24 || now >= nextDiagnosticTime else { return }
+        diagnosticCount += 1; nextDiagnosticTime = now + 30
+        Diagnostics.shared.record(.info, "disc.range", "source=\(diagnosticID) \(message)")
+    }
+    private func pageJob(_ index: Int64, speculative: Bool = false, recoveryProbe: Bool = false, retainingFrom: Int64? = nil) -> DiscPageRead {
+        if let job = pendingPages.values.first(where: { $0.contains(index) }) { return job }
+        let available = fileLength.map { ($0 - 1) / Int64(Self.pageSize) - index + 1 } ?? 1
+        let limit = max(1, Int(min(Int64(windowPages), available)))
         let pageCount = speculative
-            ? 1 + (1..<Self.readAheadPages).prefix(while: { pages[index + Int64($0)] == nil }).count : 1
-        let job = DiscPageRead(index: index, pageCount: pageCount, speculative: speculative); pendingPages[index] = job
+            ? 1 + (1..<limit).prefix(while: { pages[index + Int64($0)] == nil }).count : 1
+        if let retainingFrom, pageCount > Self.initialReadAheadPages {
+            // A fast response can finish while the decoder is paused. Reserve
+            // its storage from older LRU pages, retaining every cached page
+            // between the consumer and the new request. Total cache plus
+            // unpublished pages stays within the original 64 + 16 page budget.
+            var excess = pages.count + pageCount - Self.maxPages - Self.initialReadAheadPages
+            if excess > 0 {
+                for page in lru where !(retainingFrom..<index).contains(page) {
+                    pages.removeValue(forKey: page)
+                    excess -= 1
+                    if excess == 0 { break }
+                }
+                lru.removeAll { pages[$0] == nil }
+            }
+        }
+        let job = DiscPageRead(index: index, pageCount: pageCount, speculative: speculative,
+                               recoveryProbe: recoveryProbe, downloadedAtStart: downloadedBytes)
+        pendingPages[index] = job
         let length = fileLength, validator = validator, header = validatorHeader, resource = resourceURL
         fetchQueue.async { [self] in
             job.finish(Result { try fetch(index, pageCount: pageCount, length: length, validator: validator, validatorHeader: header, resourceURL: resource, cancellation: job.cancellation, progress: { job.publish($0) }) })
@@ -257,7 +480,7 @@ public final class HttpRangeDiscSource: @unchecked Sendable {
             var request = request
             request.timeoutInterval = configuration.timeoutIntervalForRequest
             let operation = DiscRangeRequest(start: start, end: end, length: length, validator: validator, validatorHeader: validatorHeader, resourceURL: resourceURL,
-                progress: pageCount > 1 ? progress : nil, received: { [self] count in
+                enlargedWindow: pageCount > Self.initialReadAheadPages, recognizeStream: recognizeStream && index == 0 && length == nil, progress: pageCount > 1 ? progress : nil, received: { [self] count in
                     // Partial attempts still spend the diagnostic byte budget.
                     state.lock(); received += Int64(count); state.unlock()
                 })
@@ -284,13 +507,30 @@ private final class DiscPageRead: @unchecked Sendable {
     let cancellation = DiscCancellation()
     let index: Int64, pageCount: Int
     let speculative: Bool
+    let recoveryProbe: Bool
+    let downloadedAtStart: Int64
+    enum Demand { case seek, sectorRun }
+    var nextDemand: Demand? // Only accessed while the source holds its io lock.
+    let started = ProcessInfo.processInfo.systemUptime
     private let condition = NSCondition()
     private var ready: [Int64: DiscRangeResponse] = [:]
     private var completion: Result<Void, Error>?
-    init(index: Int64, pageCount: Int, speculative: Bool) { self.index = index; self.pageCount = pageCount; self.speculative = speculative }
+    private var firstPageTime: TimeInterval?
+    private var completionTime: TimeInterval?
+    var deliveryTiming: (firstPage: TimeInterval, total: TimeInterval)? {
+        condition.lock(); defer { condition.unlock() }
+        guard let firstPageTime, let completionTime else { return nil }
+        return (firstPageTime, completionTime)
+    }
+    init(index: Int64, pageCount: Int, speculative: Bool, recoveryProbe: Bool, downloadedAtStart: Int64) {
+        self.index = index; self.pageCount = pageCount; self.speculative = speculative; self.recoveryProbe = recoveryProbe
+        self.downloadedAtStart = downloadedAtStart
+    }
+    func contains(_ page: Int64) -> Bool { page >= index && page - index < Int64(pageCount) }
     func publish(_ page: DiscRangeResponse) {
         condition.lock(); defer { condition.unlock() }
         guard completion == nil else { return }
+        if firstPageTime == nil { firstPageTime = ProcessInfo.processInfo.systemUptime - started }
         ready[page.start / Int64(HttpRangeDiscSource.pageSize)] = page
         condition.broadcast()
     }
@@ -299,6 +539,7 @@ private final class DiscPageRead: @unchecked Sendable {
         guard completion == nil else { return }
         switch value {
         case .success(let page):
+            completionTime = ProcessInfo.processInfo.systemUptime - started
             ready[page.start / Int64(HttpRangeDiscSource.pageSize)] = page
             completion = .success(())
         case .failure(let error):
@@ -309,6 +550,22 @@ private final class DiscPageRead: @unchecked Sendable {
     func cancel() { finish(.failure(DiscError.cancelled)); cancellation.cancel() }
     func cancelAndTakeReady() -> [DiscRangeResponse] {
         condition.lock()
+        return abandonLocked()
+    }
+    func abandonUnlessReady(_ index: Int64, within allowance: TimeInterval, cancellation caller: DiscCancellation?) -> [DiscRangeResponse]? {
+        let observation = caller?.observe { self.cancel() }
+        defer { if let observation { caller?.remove(observation) } }
+        let deadline = Date().addingTimeInterval(allowance)
+        condition.lock()
+        while allowance > 0, ready[index] == nil, completion == nil {
+            if !condition.wait(until: deadline) { break }
+        }
+        // Let value() surface a completed validation/transport error. The
+        // readiness check and cancellation are a single publication boundary.
+        if ready[index] != nil || completion != nil { condition.unlock(); return nil }
+        return abandonLocked()
+    }
+    private func abandonLocked() -> [DiscRangeResponse] {
         let pages = Array(ready.values); ready.removeAll()
         completion = .failure(DiscError.cancelled)
         condition.broadcast(); condition.unlock()
@@ -388,8 +645,14 @@ private final class DiscRangeTransport: NSObject, URLSessionDataDelegate, @unche
     }
 }
 
+private struct DiscRangeSizeLimit: Error {}
+
 private final class DiscRangeRequest: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let condition = NSCondition()
+    private let recognizeStream: Bool
+    private let enlargedWindow: Bool
+    private var fullResponsePrefix = false
+    private var cappedRange = false
     private let start: Int64, end: Int64, previousLength: Int64?
     private let previousValidator: String?, previousValidatorHeader: String?
     private let previousResourceURL: String?
@@ -400,7 +663,9 @@ private final class DiscRangeRequest: NSObject, URLSessionDataDelegate, @uncheck
     private var receivedBytes = 0, publishedBytes = 0
     private var redirect: URLRequest?
     private var resourceURL: String?
-    init(start: Int64, end: Int64, length: Int64?, validator: String?, validatorHeader: String?, resourceURL: String?, progress: ((DiscRangeResponse) -> Void)? = nil, received: ((Int) -> Void)? = nil) {
+    init(start: Int64, end: Int64, length: Int64?, validator: String?, validatorHeader: String?, resourceURL: String?, enlargedWindow: Bool, recognizeStream: Bool = false, progress: ((DiscRangeResponse) -> Void)? = nil, received: ((Int) -> Void)? = nil) {
+        self.recognizeStream = recognizeStream
+        self.enlargedWindow = enlargedWindow
         self.start = start; self.end = end; previousLength = length
         previousValidator = validator; previousValidatorHeader = validatorHeader
         previousResourceURL = resourceURL
@@ -423,6 +688,7 @@ private final class DiscRangeRequest: NSObject, URLSessionDataDelegate, @uncheck
             if !condition.wait(until: deadline) { failure = .timeout; done = true }
         }
         if let failure { throw failure }
+        if cappedRange { throw DiscRangeSizeLimit() }
         if let redirect { return DiscRangeResponse(data: Data(), length: 0, validator: nil, validatorHeader: nil, redirect: redirect) }
         guard receivedBytes == expected, expected > 0, let resourceURL else { throw DiscError.malformedRange }
         return DiscRangeResponse(data: bytes, length: length, validator: validator, validatorHeader: validatorHeader, resourceURL: resourceURL, start: start + Int64(publishedBytes))
@@ -432,6 +698,12 @@ private final class DiscRangeRequest: NSObject, URLSessionDataDelegate, @uncheck
         guard !done else { completionHandler(.cancel); return }
         do {
             guard let response = response as? HTTPURLResponse else { throw DiscError.network }
+            // A source can serve an extracted title/playlist as a 200 on a URL advertised as ISO.
+            // Read only a bounded prefix of that response; no full image enters the Range cache.
+            if recognizeStream, response.statusCode == 200 {
+                fullResponsePrefix = true
+                completionHandler(.allow); return
+            }
             guard response.statusCode == 206 else { throw DiscError.http(response.statusCode) }
             guard let finalURL = response.url?.absoluteString else { throw DiscError.malformedRange }
             if let previousResourceURL, previousResourceURL != finalURL { throw DiscError.resourceChanged }
@@ -440,14 +712,25 @@ private final class DiscRangeRequest: NSObject, URLSessionDataDelegate, @uncheck
             guard encoding == nil || encoding == "identity" else { throw DiscError.malformedRange }
             let range = response.value(forHTTPHeaderField: "Content-Range") ?? ""
             let parts = range.split(whereSeparator: { " -/".contains($0) })
-            guard parts.count == 4, parts[0] == "bytes", let from = Int64(parts[1]), let to = Int64(parts[2]), let total = Int64(parts[3]), total > 0,
-                  from == start, to == min(end, total - 1), to >= from, to - from <= end - start else { throw DiscError.malformedRange }
+            guard parts.count == 4, parts[0] == "bytes", range == "bytes \(parts[1])-\(parts[2])/\(parts[3])",
+                  parts.dropFirst().allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
+                  let from = Int64(parts[1]), let to = Int64(parts[2]), let total = Int64(parts[3]), total > 0,
+                  from == start, to >= from, to <= min(end, total - 1) else { throw DiscError.malformedRange }
             if let previousLength, previousLength != total { throw DiscError.resourceChanged }
             length = total; expected = Int(to - from + 1)
-            if let value = response.value(forHTTPHeaderField: "Content-Length"), Int(value) != expected { throw DiscError.malformedRange }
+            let contentLength = response.value(forHTTPHeaderField: "Content-Length")
+            if let contentLength, !contentLength.utf8.allSatisfy({ (48...57).contains($0) }) || Int(contentLength) != expected { throw DiscError.malformedRange }
             if let etag = response.value(forHTTPHeaderField: "ETag"), !etag.hasPrefix("W/") { validator = etag; validatorHeader = "ETag" }
             else { validator = response.value(forHTTPHeaderField: "Last-Modified"); validatorHeader = validator == nil ? nil : "Last-Modified" }
             if let previousValidator, previousValidator != validator || previousValidatorHeader != validatorHeader { throw DiscError.resourceChanged }
+            if to != min(end, total - 1) {
+                // A server may cap an enlarged request at a shorter prefix.
+                // Discard its entire body. Restart from the demanded page only
+                // when the prefix headers still describe the same resource.
+                guard enlargedWindow, contentLength != nil, previousLength == total, previousResourceURL == finalURL,
+                      previousValidator == validator, previousValidatorHeader == validatorHeader else { throw DiscError.malformedRange }
+                cappedRange = true; done = true; condition.broadcast(); completionHandler(.cancel); return
+            }
             completionHandler(.allow)
         } catch {
             failure = error as? DiscError ?? .network; done = true; condition.broadcast(); completionHandler(.cancel)
@@ -456,6 +739,15 @@ private final class DiscRangeRequest: NSObject, URLSessionDataDelegate, @uncheck
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         condition.lock(); defer { condition.unlock() }
         guard !done else { return }
+        if fullResponsePrefix {
+            bytes.append(data.prefix(DiscInputRecognition.prefixSize - bytes.count))
+            let playable = DiscInputRecognition.isPlayable(bytes)
+            if playable || bytes.count == DiscInputRecognition.prefixSize {
+                failure = playable ? .playableStream(isHLS: DiscInputRecognition.isHLS(bytes)) : .http(200)
+                done = true; condition.broadcast(); dataTask.cancel()
+            }
+            return
+        }
         guard expected > 0, data.count <= expected - receivedBytes else {
             failure = .malformedRange; done = true; condition.broadcast(); dataTask.cancel(); return
         }
@@ -481,6 +773,7 @@ private final class DiscRangeRequest: NSObject, URLSessionDataDelegate, @uncheck
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         condition.lock(); defer { condition.unlock() }
         guard !done else { return }
+        if fullResponsePrefix, error == nil { failure = DiscInputRecognition.isPlayable(bytes) ? .playableStream(isHLS: DiscInputRecognition.isHLS(bytes)) : .http(200) }
         if let error { failure = (error as NSError).code == NSURLErrorTimedOut ? .timeout : .network }
         done = true; condition.broadcast()
     }

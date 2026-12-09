@@ -131,6 +131,24 @@ for relative in ['lx/lx.js', 'music/prelude.js']:
     music_assets[relative] = len(copies) == 1 and copies[0].read_bytes() == source.read_bytes()
     if not music_assets[relative]:
         errors.append(f'Packaged music adapter differs from source or is missing: {relative}')
+ass_symbols = {symbol: linked(symbol) for symbol in ['tvs_ass_create', 'tvs_ass_load', 'tvs_ass_begin',
+    'tvs_ass_event', 'tvs_ass_render', 'ass_render_frame', 'ass_set_shaper']}
+for symbol, present in ass_symbols.items():
+    if not present:
+        errors.append(f'Missing linked full ASS renderer: {symbol}')
+video_models = list(app.rglob('FSRCNNx2.mlmodelc'))
+model_present = len(video_models) == 1 and (video_models[0] / 'model.espresso.net').is_file()
+if not model_present:
+    errors.append('Compiled FSRCNN model is missing or ambiguous')
+enhancement_symbols = {name: name in live for name in ['KSNativeVideoEnhancement', 'KSNativeVideoEnhancementProcessor']}
+for name, present in enhancement_symbols.items():
+    if not present:
+        errors.append(f'Missing native video enhancement implementation: {name}')
+for notice in ['LibASS-Licenses.txt', 'FSRCNN-LICENSE.txt']:
+    source = repo / 'App/Resources' / notice
+    packed = app / notice
+    if not packed.is_file() or packed.read_bytes() != source.read_bytes():
+        errors.append(f'Missing or changed packaged license: {notice}')
 report = {
     'validation_kind': 'linked-binary inspection; no device runtime execution',
     'ksplayer_linked': ksplayer,
@@ -142,6 +160,9 @@ report = {
                        'license_matches': asr_license_matches,
                        'embedded_models': embedded_models, 'system_speech': system_speech},
     'music_sources': {'cancellation_symbols': music_symbols, 'script_assets_match': music_assets},
+    'ass_renderer': ass_symbols,
+    'native_video_enhancement': {'implementation_symbols': enhancement_symbols, 'model_present': model_present,
+        'model_paths': [str(p.relative_to(app)) for p in video_models]},
     'av3a_linked_symbols': sorted(set(re.findall(r'(?m)^0x[^\n]+\s(_?\w*av3a\w*)\s*$', live, re.I))),
     'app_sha256': hashlib.sha256(executable.read_bytes()).hexdigest(),
     'linkmap_sha256': hashlib.sha256((output / 'ios-linkmap.txt').read_bytes()).hexdigest(),

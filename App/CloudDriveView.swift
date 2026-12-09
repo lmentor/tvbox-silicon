@@ -53,7 +53,11 @@ struct CloudDriveView: View {
                             SecureField(L10n.text("Aliyun Refresh Token"), text: $accounts.token)
                             SecureField(L10n.text("Baidu Cookie (BDUSS, STOKEN)"), text: Binding(get: { accounts.baiduCookie ?? "" }, set: { accounts.baiduCookie = $0.isEmpty ? nil : $0 }))
                             SecureField(L10n.text("115 Cookie (UID, CID, SEID)"), text: Binding(get: { accounts.pan115Cookie ?? "" }, set: { accounts.pan115Cookie = $0.isEmpty ? nil : $0 }))
-                            HStack { Spacer(); Button(L10n.text("Save Accounts")) { save() }.settingsButton(prominent: true).disabled(saving) }
+                            HStack {
+                                Spacer()
+                                Button(L10n.text("Save Accounts"), action: saveManualAccounts)
+                                    .settingsButton(prominent: true).disabled(saving)
+                            }
                         }
                     } label: {
                         WithPerceptionTracking {
@@ -95,6 +99,14 @@ struct CloudDriveView: View {
             }
         }
     }
+    private func saveManualAccounts() {
+        guard !saving else { return }
+        #if os(iOS)
+        dismissAppKeyboard()
+        #endif
+        save()
+    }
+
     private func save() {
         saving = true; notice = nil; error = nil
         Task {

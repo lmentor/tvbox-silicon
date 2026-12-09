@@ -118,6 +118,21 @@ private struct LocalGlassSettingsBackdrop: View {
 }
 
 extension View {
+    /// Pass the kind from the presentation item, including on the first opening
+    /// of a retained tab's cover when the presenter has not redrawn yet.
+    func localHomeSourceDialog<Item: Identifiable, Dialog: View>(
+        item: Binding<Item?>, onDismiss: @escaping () -> Void,
+        @ViewBuilder content: @escaping (Item) -> Dialog
+    ) -> some View {
+        background {
+            Color.clear.fullScreenCover(item: item, onDismiss: onDismiss) { value in
+                LocalGlassDialog(title: "", maxWidth: 440, maxHeight: 520, layout: .sources,
+                                 close: { item.wrappedValue = nil }) { content(value) }
+            }
+            .transaction { $0.disablesAnimations = true; $0.animation = nil }
+        }
+    }
+
     func localGlassSurface(cornerRadius: CGFloat = 22) -> some View {
         modifier(LocalGlassSurface(radius: cornerRadius))
     }
@@ -230,6 +245,7 @@ private struct LocalGlassDialog<Content: View>: View {
                     .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                     .modifier(LocalDialogSurface(layout: layout))
                     .environment(\.isLocalGlassDialog, true)
+                    .environment(\.localSourceGlass, layout == .sources)
                     .environment(\.localSourceCompactControls,
                                  layout == .sources && LocalSourcePanelLayout.compactControls(height: sourceFrame.height))
                     .environment(\.localGlassSharedBackdrop, false)
@@ -273,8 +289,12 @@ private struct LocalGlassDialog<Content: View>: View {
 private struct LocalGlassInputSurface: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.localSourceGlass) private var sourcePanel
     let radius: CGFloat
-    func body(content: Content) -> some View {
+    @ViewBuilder func body(content: Content) -> some View {
+        if sourcePanel {
+            content.modifier(LocalSculptedGlassSurface(radius: radius, inset: true))
+        } else {
         let dark = scheme == .dark
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content
@@ -289,6 +309,7 @@ private struct LocalGlassInputSurface: ViewModifier {
                 ], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8)
                 .allowsHitTesting(false)
             }
+        }
     }
 }
 
@@ -296,6 +317,7 @@ private struct LocalDialogSurface: ViewModifier {
     let layout: LocalDialogLayout
     @ViewBuilder func body(content: Content) -> some View {
         if layout == .player { content.localPlayerGlassSurface(cornerRadius: 24) }
+        else if layout == .sources { content.modifier(LocalSculptedGlassSurface(panel: true)) }
         else if layout == .calendar { content.modifier(LocalCalendarGlassSurface()) }
         else { content.localGlassSurface(cornerRadius: 24) }
     }

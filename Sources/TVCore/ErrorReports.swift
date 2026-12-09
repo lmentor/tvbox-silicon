@@ -4,7 +4,7 @@ import os
 #endif
 
 /// Sends the app's errors to the developer, so bugs nobody reports still get found
-/// (Services/error-reports; read them with Scripts/error-reports.py). On unless turned off in Settings.
+/// (Services/error-reports; read them with the service administrator). On unless turned off in Settings.
 /// Only error-level diagnostics go out, after Diagnostics' credential redaction, with every URL cut to
 /// its scheme and host, home folders and private IP addresses removed. Repeats are summed on the device
 /// and sent at most every six hours, so an install costs about a request a day. The ID is random.
@@ -216,11 +216,7 @@ public final class ErrorReports: @unchecked Sendable {
     }
 
     private var address: URL? {
-        #if DEBUG
-        return nil
-        #else
         return Self.endpoint
-        #endif
     }
 
     private var due: Bool {

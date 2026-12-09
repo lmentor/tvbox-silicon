@@ -1,10 +1,12 @@
-#include "TVMedia.h"
+#include "TVMByteIO.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/avstring.h>
 #include <libavutil/display.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
+#include <libavutil/parseutils.h>
 #include <libavutil/time.h>
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
@@ -15,9 +17,13 @@
 
 #define TVT_TIMEOUT_US 1500000
 #define TVT_INPUT_BYTES (24LL << 20)
+#define TVT_CACHED_FILE_TIMEOUT_US 3500000
+#define TVT_CACHED_HIGH_FPS_TIMEOUT_US 5500000
+#define TVT_CACHED_FILE_BYTES (64LL << 20)
 #define TVT_MAX_OPENS 32
 #define TVT_MAX_PACKETS 2048
 #define TVT_MAX_FRAMES 180
+#define TVT_CACHED_FILE_MAX_FRAMES 480
 #define TVT_MAX_PIXELS (8192LL * 4320)
 #define TVT_IO_BUFFER 32768
 #define TVT_MAX_SEEKS 128
@@ -34,6 +40,25 @@ typedef struct {
     TVTRequest *request;
     AVIOContext *source;
 } TVTIO;
+
+/// A MediaCache resource is a 24-byte token in hex. The cache-only handler
+/// returns local bytes or a miss, including when the app's source is offline.
+static int thumbnail_cached_file_url(const char *url) {
+    char protocol[8], host[32], credentials[4], path[256], value[8];
+    int port;
+    av_url_split(protocol, sizeof protocol, credentials, sizeof credentials, host, sizeof host,
+                 &port, path, sizeof path, url);
+    if (strcmp(protocol, "http") || credentials[0] || port <= 0 ||
+        (strcmp(host, "127.0.0.1") && strcmp(host, "localhost") && strcmp(host, "::1"))) return 0;
+    const char *token;
+    if (!av_strstart(path, "/media-cache/", &token) || strspn(token, "0123456789abcdef") != 48 ||
+        token[48] != '.') return 0;
+    const char *extension = token + 49;
+    size_t length = strspn(extension, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+    const char *query = extension + length;
+    return length > 0 && length <= 8 && *query == '?' &&
+        av_find_info_tag(value, sizeof value, "cacheOnly", query) && !strcmp(value, "1");
+}
 
 /// Forward HTTP's location/cookies options through the wrapper. HLS resolves relative segment URLs against
 /// the final redirected playlist URL and carries cookies returned by the server into later requests.
@@ -193,6 +218,11 @@ void tvm_thumbnail_free(TVMThumbnail *thumbnail) {
 
 int tvm_thumbnail(const char *url, const char *headers, double seconds, int maxWidth, int maxHeight,
                   void *context, TVMInterruptFunction interrupted, TVMThumbnail *thumbnail) {
+    return tvm_thumbnail_source(url, headers, seconds, maxWidth, maxHeight, context, interrupted, thumbnail, NULL, 0);
+}
+
+int tvm_thumbnail_source(const char *url, const char *headers, double seconds, int maxWidth, int maxHeight,
+                  void *context, TVMInterruptFunction interrupted, TVMThumbnail *thumbnail, const TVMByteSource *source, int isHLS) {
     if (!thumbnail) return AVERROR(EINVAL);
     memset(thumbnail, 0, sizeof *thumbnail);
     if (!url || !*url || !isfinite(seconds) || seconds < 0 || seconds > 1e9 ||
@@ -213,6 +243,18 @@ int tvm_thumbnail(const char *url, const char *headers, double seconds, int maxW
     if (!format) return status;
     format->opaque = &request;
     format->interrupt_callback = (AVIOInterruptCB){ thumbnail_interrupted, &request };
+    TVMByteIO byteInput = { .source = source, .remaining = &request.remaining,
+        .maxSeeks = TVT_MAX_SEEKS, .interrupt = format->interrupt_callback };
+    AVIOContext *customIO = NULL;
+    const AVInputFormat *customFormat = isHLS ? av_find_input_format("hls") : NULL;
+    if (source) {
+        if (!source->read || source->size <= 0 || !source->demuxer ||
+            !(customFormat = av_find_input_format(source->demuxer))) { status = AVERROR(EINVAL); goto cleanup; }
+        customIO = tvm_byte_open(&byteInput);
+        if (!customIO) { status = AVERROR(ENOMEM); goto cleanup; }
+        format->pb = customIO;
+        format->flags |= AVFMT_FLAG_CUSTOM_IO;
+    }
     format->io_open = thumbnail_io_open;
     format->io_close2 = thumbnail_io_close;
     format->probesize = 1 << 20;
@@ -226,14 +268,26 @@ int tvm_thumbnail(const char *url, const char *headers, double seconds, int maxW
     av_dict_set(&options, "rw_timeout", "2000000", 0);
     av_dict_set(&options, "http_persistent", "0", 0);
     av_dict_set(&options, "http_multiple", "0", 0);
-    av_dict_set(&options, "max_reload", "0", 0);
-    av_dict_set(&options, "m3u8_hold_counters", "1", 0);
+    // The HLS demuxer counts its first open as a reload and can revisit a sequence
+    // during probe/seek. The shared interrupt deadline bounds stalled playlists.
+    av_dict_set(&options, "max_reload", "1", 0);
     av_dict_set(&options, "allowed_media_types", "video", 0);
     av_dict_set(&options, "skip_estimate_duration_from_pts", "1", 0);
     if (headers && *headers) av_dict_set(&options, "headers", headers, 0);
-    status = avformat_open_input(&format, url, NULL, &options);
+    status = avformat_open_input(&format, url, customFormat, &options);
     av_dict_free(&options);
     if (status < 0) goto cleanup;
+    // Long GOPs in 4K MKV/MP4 can require more packets and local bytes before
+    // the target frame. Extend the original deadline rather than restarting it.
+    // MP4 may only publish its duration in find_stream_info. The local resource
+    // already exposes its finite file length through AVIO at this point.
+    int cachedFile = thumbnail_cached_file_url(url) &&
+        (av_match_name("matroska", format->iformat->name) || av_match_name("mov", format->iformat->name)) &&
+        format->pb && (format->pb->seekable & AVIO_SEEKABLE_NORMAL) && avio_size(format->pb) > 0;
+    if (cachedFile) {
+        request.deadline += TVT_CACHED_FILE_TIMEOUT_US - TVT_TIMEOUT_US;
+        request.remaining += TVT_CACHED_FILE_BYTES - TVT_INPUT_BYTES;
+    }
     probeStreams = format->nb_streams;
     probeOptions = av_calloc(FFMAX(1, probeStreams), sizeof *probeOptions);
     if (!probeOptions) { status = AVERROR(ENOMEM); goto cleanup; }
@@ -257,8 +311,8 @@ int tvm_thumbnail(const char *url, const char *headers, double seconds, int maxW
     if (!decoder) { status = AVERROR_DECODER_NOT_FOUND; goto cleanup; }
     status = avcodec_parameters_to_context(decoder, stream->codecpar);
     if (status < 0) goto cleanup;
-    decoder->thread_count = 1;
-    decoder->thread_type = 0;
+    decoder->thread_count = cachedFile ? 2 : 1;
+    decoder->thread_type = cachedFile ? FF_THREAD_FRAME | FF_THREAD_SLICE : 0;
     decoder->max_pixels = TVT_MAX_PIXELS;
     status = avcodec_open2(decoder, codec, NULL);
     if (status < 0) goto cleanup;
@@ -269,20 +323,44 @@ int tvm_thumbnail(const char *url, const char *headers, double seconds, int maxW
         relative = FFMIN(relative, FFMAX(0, format->duration - 100000));
     int64_t target = start + relative;
     int64_t seekTime = av_rescale_q(target, AV_TIME_BASE_Q, stream->time_base);
+    if (cachedFile && !thumbnail_interrupted(&request)) {
+        AVRational rate = av_guess_frame_rate(format, stream, NULL);
+        if (rate.den > 0 && av_q2d(rate) >= 50) {
+            // The MOV index describes decode time. Use its distance only to
+            // budget long preroll, never as a presentation-time seek target.
+            const AVIndexEntry *key = avformat_index_get_entry_from_timestamp(stream, seekTime, AVSEEK_FLAG_BACKWARD);
+            if (key && key->timestamp != AV_NOPTS_VALUE && key->timestamp <= seekTime &&
+                av_sat_sub64(seekTime, key->timestamp) >= av_rescale_q(3, (AVRational){1, 1}, stream->time_base))
+                request.deadline += TVT_CACHED_HIGH_FPS_TIMEOUT_US - TVT_CACHED_FILE_TIMEOUT_US;
+        }
+    }
+    // Give the demuxer the requested presentation time. MOV translates PTS
+    // to index DTS itself; seeking a second time to an entry's DTS can put
+    // the decoder one entire GOP too early. Matroska also loads Cues here.
     status = avformat_seek_file(format, video, INT64_MIN, seekTime, seekTime, AVSEEK_FLAG_BACKWARD);
     if (status < 0 && relative > 250000) goto cleanup;
     avcodec_flush_buffers(decoder);
     packet = av_packet_alloc(); frame = av_frame_alloc(); last = av_frame_alloc();
     if (!packet || !frame || !last) { status = AVERROR(ENOMEM); goto cleanup; }
+    int preroll = cachedFile;
+    int frameLimit = cachedFile ? TVT_CACHED_FILE_MAX_FRAMES : TVT_MAX_FRAMES;
     for (int packets = 0; packets < TVT_MAX_PACKETS && !thumbnail_interrupted(&request); packets++) {
         int readStatus = av_read_frame(format, packet);
         if (readStatus < 0 && readStatus != AVERROR_EOF) { status = readStatus; break; }
         if (readStatus >= 0 && packet->stream_index != video) { av_packet_unref(packet); continue; }
+        // Only references are needed early in a long GOP. Decode every frame
+        // near the requested picture, including reordered frames and the EOF fallback.
+        if (preroll) {
+            if (readStatus < 0 || packet->pts == AV_NOPTS_VALUE ||
+                av_rescale_q(packet->pts, stream->time_base, AV_TIME_BASE_Q) >= target - AV_TIME_BASE)
+                preroll = 0;
+            decoder->skip_frame = preroll ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+        }
         status = avcodec_send_packet(decoder, readStatus == AVERROR_EOF ? NULL : packet);
         av_packet_unref(packet);
         if (status < 0 && status != AVERROR_EOF) break;
         while (!thumbnail_interrupted(&request) && (status = avcodec_receive_frame(decoder, frame)) >= 0) {
-            if (++frames > TVT_MAX_FRAMES) { status = AVERROR(E2BIG); goto cleanup; }
+            if (++frames > frameLimit) { status = AVERROR(E2BIG); goto cleanup; }
             int64_t pts = frame->best_effort_timestamp;
             int64_t at = pts != AV_NOPTS_VALUE ? av_rescale_q(pts, stream->time_base, AV_TIME_BASE_Q) : AV_NOPTS_VALUE;
             if ((at != AV_NOPTS_VALUE && at >= target && at <= target + 2000000) ||
@@ -317,6 +395,8 @@ cleanup:
     av_frame_free(&last); av_frame_free(&frame); av_packet_free(&packet);
     avcodec_free_context(&decoder);
     avformat_close_input(&format);
+    tvm_byte_close(&customIO);
+    if (byteInput.error) { tvm_thumbnail_free(thumbnail); status = byteInput.error; }
     if (thumbnail_interrupted(&request)) { tvm_thumbnail_free(thumbnail); return AVERROR_EXIT; }
     return thumbnail->pixels ? 0 : status < 0 ? status : AVERROR_INVALIDDATA;
 }

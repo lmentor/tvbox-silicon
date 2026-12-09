@@ -297,9 +297,16 @@ struct AListServerForm: View {
             .textInputAutocapitalization(.never)
             #endif
         SecureField(L10n.text("Password (Optional)"), text: $server.password)
+            #if os(iOS)
+            .submitLabel(.done).onSubmit(save)
+            #endif
     }
 
     private func save() {
+        guard canSave else { return }
+        #if os(iOS)
+        dismissAppKeyboard()
+        #endif
         checking = true; error = nil
         Task {
             defer { checking = false }

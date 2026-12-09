@@ -46,6 +46,14 @@ public enum SubscriptionUpdateFrequency: String, Codable, CaseIterable, Identifi
         active = true; foreground &+= 1
     }
     public func leaveForeground() { active = false }
+    /// Restored timestamps belong to the restored subscriptions. An old check
+    /// must not complete into this new schedule after its request was cancelled.
+    public func reloadAfterBackup() {
+        successes = defaults.data(forKey: Self.successKey)
+            .flatMap { try? JSONDecoder().decode([String: Date].self, from: $0) } ?? [:]
+        foreground &+= 1
+        attempted.removeAll(); inFlight.removeAll()
+    }
     public func lastSuccess(for address: String) -> Date? { successes[address] }
     public func begin(address: String, frequency: SubscriptionUpdateFrequency) -> Check? {
         guard active, inFlight[address] == nil, attempted[address] != foreground else { return nil }

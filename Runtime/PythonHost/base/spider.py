@@ -11,7 +11,9 @@ import os
 import re
 import time
 from abc import ABCMeta
+from contextvars import ContextVar
 from importlib.machinery import SourceFileLoader
+from urllib.parse import urlencode
 
 import requests
 
@@ -23,10 +25,27 @@ class _Runtime:
 
 
 _runtime = _Runtime()
+_constructing = ContextVar('crawler_constructor_runtime', default=None)
 
 
 def _runtime_of(spider):
-    return getattr(spider, '_tvbox_runtime', None) or _runtime
+    return getattr(spider, '_tvbox_runtime', None) or _constructing.get() or _runtime
+
+
+class _Resource:
+    def __init__(self, name):
+        self.name = name
+
+    def __get__(self, instance, owner):
+        if instance is None:
+            return self
+        runtime = _runtime_of(instance)
+        return runtime if self.name == 'runtime' else getattr(runtime, self.name)
+
+
+class _UnavailableJavaScript:
+    def eval(self, source, options=None):
+        raise NotImplementedError('Yingxia has no Python-to-QuickJS bridge')
 
 
 def _read_cache(runtime):
@@ -47,6 +66,11 @@ def _write_cache(runtime, values):
 
 
 class Spider(metaclass=ABCMeta):
+    runtime = _Resource('runtime')
+    net = _Resource('net')
+    local = _Resource('local')
+    js = _UnavailableJavaScript()
+
     def __init__(self):
         self.extend = ''
 
@@ -54,19 +78,19 @@ class Spider(metaclass=ABCMeta):
         pass
 
     def homeContent(self, filter):
-        return {}
+        return {'class': []}
 
     def homeVideoContent(self):
-        return {}
+        return {'list': []}
 
     def categoryContent(self, tid, pg, filter, extend):
-        return {}
+        return {'list': []}
 
     def detailContent(self, ids):
-        return {}
+        return {'list': []}
 
     def searchContent(self, key, quick, pg='1'):
-        return {}
+        return {'list': []}
 
     def searchContentPage(self, key, quick, pg):
         return self.searchContent(key, quick, pg)
@@ -80,6 +104,9 @@ class Spider(metaclass=ABCMeta):
     def localProxy(self, param):
         return [404, 'text/plain', '']
 
+    def proxy(self, params):
+        return [404, 'text/plain', '']
+
     def isVideoFormat(self, url):
         return False
 
@@ -87,7 +114,7 @@ class Spider(metaclass=ABCMeta):
         return False
 
     def action(self, action):
-        return ''
+        return {}
 
     def destroy(self):
         pass
@@ -102,8 +129,13 @@ class Spider(metaclass=ABCMeta):
         self.extend = extend
 
     def loadSpider(self, name):
-        spider = self.loadModule(name).Spider()
-        spider._tvbox_runtime = _runtime_of(self)
+        runtime = _runtime_of(self)
+        token = _constructing.set(runtime)
+        try:
+            spider = self.loadModule(name).Spider()
+        finally:
+            _constructing.reset(token)
+        spider._tvbox_runtime = runtime
         return spider
 
     def loadModule(self, name):
@@ -156,6 +188,28 @@ class Spider(metaclass=ABCMeta):
 
     def getProxyUrl(self, local=True):
         return _runtime_of(self).proxy_url
+
+    def proxyUrl(self, params=None, local=True):
+        if type(local) is not bool:
+            raise TypeError('local must be a boolean')
+        if params is None:
+            params = {}
+        if not isinstance(params, dict) or any(not isinstance(key, str) or not isinstance(value, str)
+                                               for key, value in params.items()):
+            raise TypeError('proxyUrl parameters must have string keys and values')
+        if 'do' in params or 'siteKey' in params:
+            raise ValueError('do and siteKey are reserved proxy parameters')
+        if not local:
+            raise NotImplementedError('Yingxia Python proxy is available on this device via loopback')
+        runtime = _runtime_of(self)
+        query = urlencode({'do': 'py', 'siteKey': runtime.site_key, **params})
+        return runtime.proxy_url.split('?', 1)[0] + '?' + query
+
+    def dialog(self, options, callback=None):
+        raise NotImplementedError('Yingxia has no Python crawler dialog bridge')
+
+    def danmakuUrl(self, id):
+        raise NotImplementedError('Yingxia has no Python crawler danmaku callback route')
 
     def log(self, message):
         print(json.dumps(message, ensure_ascii=False) if isinstance(message, (dict, list)) else message, flush=True)

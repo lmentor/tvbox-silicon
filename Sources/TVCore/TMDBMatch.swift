@@ -313,14 +313,28 @@ public enum TMDBMatch {
 
     /// One work's details: a candidate the viewer picked.
     public static func details(_ type: MediaType, id: Int, season: Int?, language: String = TMDBMatch.language, session: URLSession = .shared) async throws -> Details {
-        if let custom = TMDBServiceSettings.load().custom {
-            return try await CustomTMDBService.details(type, id: id, season: season, language: language, config: custom, session: session)
-        }
-        return try await builtinDetails(type, id: id, season: season, language: language, session: session)
+        try await details(type, id: id, season: season, language: language, configuration: TMDBServiceSettings.load(), builtinBase: base, session: session)
     }
 
-    private static func builtinDetails(_ type: MediaType, id: Int, season: Int?, language: String, session: URLSession) async throws -> Details {
-        var parts = URLComponents(url: base.appending(path: "details"), resolvingAgainstBaseURL: false)!
+    /// Queued consumers can pin routing for all requests belonging to one cached result.
+    static func details(_ type: MediaType, id: Int, season: Int?, language: String,
+                        configuration: TMDBServiceSettings, builtinBase: URL, session: URLSession = .shared) async throws -> Details {
+        if let custom = configuration.custom {
+            return try await CustomTMDBService.details(type, id: id, season: season, language: language, config: custom, session: session)
+        }
+        return try await builtinDetails(type, id: id, season: season, language: language, session: session, base: builtinBase)
+    }
+
+    /// The carousel needs artwork and the IMDb trailer identity, without cast or episode lists.
+    public static func artworkDetails(_ type: MediaType, id: Int, language: String = TMDBMatch.language, session: URLSession = .shared) async throws -> Details {
+        if let custom = TMDBServiceSettings.load().custom {
+            return try await CustomTMDBService.details(type, id: id, season: nil, language: language, config: custom, session: session, artworkOnly: true)
+        }
+        return try await builtinDetails(type, id: id, season: nil, language: language, session: session)
+    }
+
+    private static func builtinDetails(_ type: MediaType, id: Int, season: Int?, language: String, session: URLSession, base: URL? = nil) async throws -> Details {
+        var parts = URLComponents(url: (base ?? Self.base).appending(path: "details"), resolvingAgainstBaseURL: false)!
         parts.queryItems = [URLQueryItem(name: "type", value: type.rawValue), URLQueryItem(name: "id", value: String(id)),
                             URLQueryItem(name: "language", value: language), URLQueryItem(name: "v", value: "4")] + (season.map { [URLQueryItem(name: "season", value: String($0))] } ?? [])
         return try await get(Details.self, parts.url!, session: session)
@@ -421,6 +435,8 @@ public actor TMDBMatchStore {
     /// The notification object is the source/video match key whose manual choice changed.
     /// Automatic answer saves are silent, so displaying artwork never creates a reload loop.
     public static let choiceChanged = Notification.Name("TMDBMatchChoiceChanged")
+    /// Local consumers discard retained lookup state without starting requests.
+    public static let restored = Notification.Name("TMDBMatchStoreRestored")
 
     public enum Choice: Codable, Hashable, Sendable {
         case work(TMDBMatch.MediaType, Int, season: Int?)
@@ -438,6 +454,8 @@ public actor TMDBMatchStore {
     private let choicesURL: URL
     private var entries: [String: Entry]?
     private var choices: [String: Choice]?
+    private var backupSuspended = false
+    private var generation = UUID()
     private static let limit = 600
     private static let matchingVersion = 2
 
@@ -452,28 +470,49 @@ public actor TMDBMatchStore {
         return identity == "builtin" ? key : identity + "|" + key
     }
 
+    public func operationRevision() -> UUID? { backupSuspended ? nil : generation }
+    public func isCurrent(_ revision: UUID) -> Bool { !backupSuspended && revision == generation }
+
+    public func prepareForBackupRestore() {
+        backupSuspended = true; generation = UUID()
+    }
+
+    public func reloadAfterBackup() async throws {
+        prepareForBackupRestore()
+        let restored: [String: Choice]
+        do { restored = try JSONDecoder().decode([String: Choice].self, from: Data(contentsOf: choicesURL)) }
+        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { restored = [:] }
+        // Automatic matches belong to the prior choices/settings and are derived.
+        if FileManager.default.fileExists(atPath: cacheURL.path) { try FileManager.default.removeItem(at: cacheURL) }
+        choices = restored; entries = [:]; backupSuspended = false
+        await MainActor.run { NotificationCenter.default.post(name: Self.restored, object: self) }
+    }
+
     public func answer(for key: String, now: Date = Date()) -> TMDBMatch.Answer? {
-        guard let entry = loadEntries()[key], entry.version == Self.matchingVersion,
+        guard !backupSuspended, let entry = loadEntries()[key], entry.version == Self.matchingVersion,
               entry.answer.status != .matched || entry.answer.details != nil else { return nil }
         // A match stands a week; "not found" and an open choice are asked again the next day.
         let keep: TimeInterval = entry.answer.status == .matched ? 7 * 86400 : 86400
         return now.timeIntervalSince(entry.saved) < keep ? entry.answer : nil
     }
 
-    public func save(_ answer: TMDBMatch.Answer, for key: String, now: Date = Date()) {
+    @discardableResult public func save(_ answer: TMDBMatch.Answer, for key: String, now: Date = Date(), revision: UUID? = nil) -> Bool {
+        guard !backupSuspended, revision == nil || revision == generation else { return false }
         var entries = loadEntries()
         // Incomplete matches are failed requests, not stable answers for this source video.
-        guard answer.status != .matched || answer.details != nil else { return }
+        guard answer.status != .matched || answer.details != nil else { return false }
         entries[key] = Entry(answer: answer, saved: now, version: Self.matchingVersion)
         if entries.count > Self.limit {
             for old in entries.sorted(by: { $0.value.saved < $1.value.saved }).prefix(entries.count - Self.limit) { entries[old.key] = nil }
         }
         self.entries = entries
         write(entries, to: cacheURL)
+        return true
     }
 
     /// A kept match with newer details (a series' new episodes). It keeps when it was saved: the match still expires.
-    public func update(_ details: TMDBMatch.Details, for key: String) -> TMDBMatch.Answer? {
+    public func update(_ details: TMDBMatch.Details, for key: String, revision: UUID? = nil) -> TMDBMatch.Answer? {
+        guard !backupSuspended, revision == nil || revision == generation else { return nil }
         var entries = loadEntries()
         guard let entry = entries[key], entry.answer.status == .matched else { return nil }
         let old = entry.answer
@@ -485,15 +524,17 @@ public actor TMDBMatchStore {
         return answer
     }
 
-    public func choice(for key: String) -> Choice? { loadChoices()[key] }
+    public func choice(for key: String) -> Choice? { backupSuspended ? nil : loadChoices()[key] }
 
-    public func choose(_ choice: Choice?, for key: String) async {
+    @discardableResult public func choose(_ choice: Choice?, for key: String, revision: UUID? = nil) async -> Bool {
+        guard !backupSuspended, revision == nil || revision == generation else { return false }
         var choices = loadChoices()
-        guard choices[key] != choice else { return }
+        guard choices[key] != choice else { return true }
         choices[key] = choice
         self.choices = choices
         write(choices, to: choicesURL)
         await MainActor.run { NotificationCenter.default.post(name: Self.choiceChanged, object: key) }
+        return true
     }
 
     private func loadEntries() -> [String: Entry] {

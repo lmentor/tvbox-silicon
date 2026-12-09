@@ -30,7 +30,7 @@ struct LocalPushView: View {
     init(input: String = "", title: String = "", metadataHint: MediaMetadataHint? = nil, routesInStack: Bool = true) {
         initialInput = input; initialTitle = title; initialHint = metadataHint; self.routesInStack = routesInStack
     }
-    private var sources: [Site] { store.subscription.map { config in MediaPush.sources(config.sites).filter { $0.canBrowse(jarURL: config.spiderURL) } } ?? [] }
+    private var sources: [Site] { store.pushSources }
     var body: some View {
         WithPerceptionTracking {
             Form {
@@ -44,6 +44,7 @@ struct LocalPushView: View {
                         if let localFile { Text(localFile.lastPathComponent).font(.footnote) }
                     } else { TextField(mode == "push" ? "分享 / 磁力链接" : mode == "sniff" ? "网页地址" : "视频地址", text: $input, axis: .vertical).autocorrectionDisabled().textInputAutocapitalization(.never) }
                     TextField("影片名称（可选）", text: $title)
+                        .submitLabel(.go).onSubmit(open)
                     if mode != "push" && mode != "file" {
                         TextField("请求头（JSON 对象，可选）", text: $headers, axis: .vertical).autocorrectionDisabled().textInputAutocapitalization(.never)
                     }
@@ -130,6 +131,7 @@ struct LocalPushView: View {
         }
     }
     private func open() {
+        guard !model.busy, !readingFile else { return }
         cancel()
         do {
             let headerValues: [String: String] = headers.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [:] : try JSONDecoder().decode([String: String].self, from: Data(headers.utf8))
@@ -139,7 +141,9 @@ struct LocalPushView: View {
                 guard let source = sources.first(where: { $0.id == selectedSource }), let subscription = store.subscription else {
                     throw TVError.unsupported("请选择可用的推送站点")
                 }
+                guard !value.input.isEmpty else { throw TVError.unsupported("请输入推送链接") }
                 let client = CatalogClient(site: source, origin: subscription.origin, jarURL: subscription.spiderURL).applying(subscription)
+                dismissAppKeyboard()
                 operation = Task {
                     await model.resolve(value, client: client)
                     guard !Task.isCancelled, pageActive, let video = model.video else { return }
@@ -152,6 +156,7 @@ struct LocalPushView: View {
                 }
             } else {
                 let record = try LocalMediaLibrary.shared.register(value, mode: mode == "file" ? .file : mode == "sniff" ? .sniff : .direct)
+                dismissAppKeyboard()
                 var client = CatalogClient(site: record.site, origin: LocalMediaLibrary.origin)
                 if let subscription = store.subscription { client = client.applying(subscription) }
                 show(PushDestination(video: record.video, client: client, hint: value.metadataHint))

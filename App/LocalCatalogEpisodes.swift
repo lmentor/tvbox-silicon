@@ -38,10 +38,8 @@ struct LocalCatalogDetailEpisodeCard: View {
     let loading: Bool
     private var size: String? { value.fileDetail?.components(separatedBy: " · ").last.flatMap { ["M", "G", "T"].contains(where: $0.hasSuffix) ? $0 : nil } }
     private var overview: String { value.info?.overview.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
-    private var artwork: URL? { movieArtwork ?? value.info?.still ?? video.poster }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if artwork != nil {
                 Color.clear.aspectRatio(16.0 / 9.0, contentMode: .fit)
                     .overlay { LocalCatalogEpisodeArtwork(primary: movieArtwork ?? value.info?.still, fallback: video.poster, headers: video.posterHeaders) }
                     .overlay {
@@ -54,7 +52,6 @@ struct LocalCatalogDetailEpisodeCard: View {
                             badge("\(Int(runtime)) 分钟").padding(8)
                         }
                     }.clipped()
-            } else { badges.padding([.top, .horizontal], 9) }
             VStack(alignment: overview.isEmpty ? .center : .leading, spacing: 6) {
                 Text(value.title).font(.system(size: 13, weight: .medium)).lineLimit(overview.isEmpty ? 2 : 1)
                     .frame(maxWidth: .infinity, alignment: overview.isEmpty ? .center : .leading)
@@ -65,6 +62,7 @@ struct LocalCatalogDetailEpisodeCard: View {
             }.padding(.horizontal, 13).padding(.top, 12).padding(.bottom, 14)
         }
         .frame(width: 216, alignment: .topLeading)
+        .background(.primary.opacity(0.045))
         .clipShape(RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
     }
     private var badges: some View {
@@ -83,22 +81,85 @@ struct LocalCatalogDetailEpisodeCard: View {
 /// Keep the source poster visible if a TMDB still is missing or its download/decoding fails.
 /// Source-specific headers belong only to that source's poster, never to image.tmdb.org.
 struct LocalCatalogEpisodeArtwork: View {
+    @AppStorage("local.tmdb.custom.v1") private var tmdbSettings = Data()
+    @Environment(\.isLocalPageActive) private var pageActive
     let primary: URL?
     let fallback: URL?
     let headers: [String: String]
     @State private var loaded: CGImage?
+    @State private var sourceLoaded: CGImage?
+    @State private var loadedRequest: Request?
+    @State private var sourceRequest: Request?
+    @State private var cacheRevision = MediaCache.shared.revision
+    private struct Request: Equatable {
+        let url: URL?
+        let headers: [String: String]
+        let revision: UInt64
+        let active: Bool
+    }
+    private var sourceKey: Request {
+        _ = tmdbSettings
+        return Request(url: fallback.map { TMDBServiceSettings.artworkURL($0) }, headers: headers,
+                       revision: cacheRevision, active: pageActive)
+    }
+    private var primaryKey: Request {
+        _ = tmdbSettings
+        let url = primary.map { TMDBServiceSettings.artworkURL($0) }
+        return Request(url: url == sourceKey.url ? nil : url, headers: [:], revision: cacheRevision, active: pageActive)
+    }
     var body: some View {
         ZStack {
-            PosterImage(url: fallback, headers: headers, symbol: "play.rectangle")
-            if let loaded { Color.clear.overlay { Image(decorative: loaded, scale: 1).resizable().scaledToFill() } }
+            LocalEpisodeArtworkPlaceholder()
+            if sourceRequest == sourceKey, let sourceLoaded { Color.clear.overlay { Image(decorative: sourceLoaded, scale: 1).resizable().scaledToFill() } }
+            if loadedRequest == primaryKey, let loaded { Color.clear.overlay { Image(decorative: loaded, scale: 1).resizable().scaledToFill() } }
         }.clipped()
-            .task(id: primary) {
-                loaded = nil
-                guard let primary, primary != fallback else { return }
-                let image = await TMDBArtwork.load(primary, maxPixels: 720)
+            .task(id: sourceKey) {
+                let owner = sourceKey
+                guard owner.active else { return }
+                sourceLoaded = nil
+                let image = await Self.loadSource(owner.url, headers: owner.headers)
                 guard !Task.isCancelled else { return }
-                loaded = image
+                sourceRequest = owner; sourceLoaded = image
             }
+            .task(id: primaryKey) {
+                let owner = primaryKey
+                guard owner.active else { return }
+                loaded = nil
+                // Independent tasks display whichever cover arrives first.
+                // A stalled source never delays a successful TMDB still.
+                let image = await Self.loadSource(owner.url, headers: [:])
+                guard !Task.isCancelled else { return }
+                loadedRequest = owner; loaded = image
+            }
+            .onReceive(NotificationCenter.default.publisher(for: MediaCache.invalidated).receive(on: DispatchQueue.main)) { _ in
+                cacheRevision = MediaCache.shared.revision
+            }
+    }
+    private static func loadSource(_ url: URL?, headers: [String: String]) async -> CGImage? {
+        guard let url else { return nil }
+        return try? await PosterLoader.shared.load(PosterResource(url: url, headers: headers)).image
+    }
+}
+
+/// A local image surface remains visible during loading, with missing metadata,
+/// and after either image host fails. It does not depend on the icon font loader.
+struct LocalEpisodeArtworkPlaceholder: View {
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.16, green: 0.22, blue: 0.28),
+                                    Color(red: 0.08, green: 0.12, blue: 0.18)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(.white.opacity(0.04)).padding(12)
+                .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.10), lineWidth: 1).padding(12) }
+            VStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    ForEach(0..<4) { _ in RoundedRectangle(cornerRadius: 2).fill(.white.opacity(0.12)).frame(width: 13, height: 5) }
+                }
+                Color.clear.frame(height: 40)
+                Text("暂无剧照").font(.caption2.weight(.medium)).foregroundStyle(.white.opacity(0.65))
+            }
+        }.accessibilityHidden(true).allowsHitTesting(false)
     }
 }
 

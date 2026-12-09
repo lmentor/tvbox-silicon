@@ -21,11 +21,15 @@ struct SubtitleStyleView: View {
     var body: some View {
         WithPerceptionTracking {
             page
-                .appOnChange(of: style) { _, new in if !adjusting { new.save() } }
+                .appOnChange(of: style) { _, new in if !adjusting, new != SubtitleStyle.load() { new.save() } }
                 .appOnChange(of: adjusting) { _, now in if !now { style.save() } }
-                .appOnChange(of: delay) { _, new in SubtitleDelay.save(new) }
+                .appOnChange(of: delay) { _, new in if new != SubtitleDelay.load() { SubtitleDelay.save(new) } }
                 // The player's menu steps the delay too (the Mac shows Settings beside the player).
                 .onReceive(NotificationCenter.default.publisher(for: SubtitleDelay.changed)) { _ in delay = SubtitleDelay.load() }
+                .onReceive(NotificationCenter.default.publisher(for: LocalBackupReload.changed)) { note in
+                    guard LocalBackupReload.includes(note, [.settings]) else { return }
+                    style = SubtitleStyle.load(); delay = SubtitleDelay.load()
+                }
         }
     }
 
@@ -236,20 +240,12 @@ private struct FormSubtitleStylePage: View {
                         Text(L10n.text("Drag the subtitle on the picture to put it anywhere. It snaps to the center line."))
                     }
                     Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            LabeledContent {
-                                Text(style.sizeTitle).monospacedDigit().foregroundStyle(.secondary)
-                            } label: {
-                                FormLabel(symbol: "textformat.size", tint: .orange, title: L10n.text("Size"))
-                            }
-                            Slider(value: $style.size, in: SubtitleStyle.sizes) {
-                                Text(L10n.text("Size"))
-                            } minimumValueLabel: {
-                                Image(systemName: "textformat.size.smaller").accessibilityLabel(L10n.text("Smaller"))
-                            } maximumValueLabel: {
-                                Image(systemName: "textformat.size.larger").accessibilityLabel(L10n.text("Larger"))
-                            } onEditingChanged: { adjusting = $0 }
-                            .labelsHidden()
+                        HStack(spacing: 8) {
+                            FormLabel(symbol: "textformat.size", tint: .orange, title: L10n.text("Size"))
+                            Slider(value: $style.size, in: SubtitleStyle.sizes, onEditingChanged: { adjusting = $0 })
+                                .accessibilityLabel(L10n.text("Size"))
+                                .accessibilityValue(style.sizeTitle)
+                            Text(style.sizeTitle).monospacedDigit().foregroundStyle(.secondary).fixedSize()
                         }
                         Picker(selection: $style.font) {
                             ForEach(SubtitleFonts.choices, id: \.self) { family in
@@ -297,20 +293,12 @@ private struct FormSubtitleStylePage: View {
                         Text(L10n.text("Effects"))
                     }
                     Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            LabeledContent {
-                                Text(SubtitleDelay.title(delay)).monospacedDigit().foregroundStyle(.secondary)
-                            } label: {
-                                FormLabel(symbol: "clock.arrow.circlepath", tint: .teal, title: L10n.text("Subtitle Delay"))
-                            }
-                            Slider(value: $delay, in: SubtitleDelay.range, step: SubtitleDelay.step) {
-                                Text(L10n.text("Subtitle Delay"))
-                            } minimumValueLabel: {
-                                Image(systemName: "minus").accessibilityLabel(L10n.text("Smaller"))
-                            } maximumValueLabel: {
-                                Image(systemName: "plus").accessibilityLabel(L10n.text("Larger"))
-                            }
-                            .labelsHidden()
+                        HStack(spacing: 8) {
+                            FormLabel(symbol: "clock.arrow.circlepath", tint: .teal, title: L10n.text("Subtitle Delay"))
+                            Slider(value: $delay, in: SubtitleDelay.range, step: SubtitleDelay.step)
+                                .accessibilityLabel(L10n.text("Subtitle Delay"))
+                                .accessibilityValue(SubtitleDelay.title(delay))
+                            Text(SubtitleDelay.title(delay)).monospacedDigit().foregroundStyle(.secondary).fixedSize()
                         }
                         if delay != 0 {
                             Button(L10n.text("Reset")) { delay = 0 }

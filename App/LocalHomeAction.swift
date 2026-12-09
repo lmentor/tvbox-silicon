@@ -32,11 +32,12 @@ enum LocalHomeActionTarget: Codable, Hashable {
     case site(LocalHomeSourceSelection, title: String)
     case html(id: String, title: String)
     case manga(key: String, title: String)
+    case telegram(id: String?, title: String)
 
     var title: String {
         switch self {
         case .home: "首页"
-        case .site(_, let title), .html(_, let title), .manga(_, let title): title
+        case .site(_, let title), .html(_, let title), .manga(_, let title), .telegram(_, let title): title
         }
     }
 
@@ -64,6 +65,8 @@ enum LocalHomeActionTarget: Codable, Hashable {
             return id.isEmpty || id == "builtin" ? nil : value
         case .manga(let key, _):
             return key.isEmpty ? nil : value
+        case .telegram(let id, _):
+            return id?.isEmpty == true ? nil : value
         }
     }
 }

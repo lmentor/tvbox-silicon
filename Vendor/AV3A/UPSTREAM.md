@@ -1,7 +1,8 @@
 # AV3A audio in the independent iOS edition
 
-This directory contains the native AVS3A reference decoder used by the local
-iOS 16.2 arm64 build. The application calls it in process through the unified
+This directory retains the local integration and pinned inventory for the
+native AVS3A decoder used by the iOS 16.2 arm64 build. Reference source is
+imported separately with Scripts/fetch-vendor-dependencies.py under its terms. The application calls it in process through the unified
 FFmpeg library. It does not launch an external executable.
 
 The reference source is pinned to:
@@ -13,7 +14,7 @@ The reference source is pinned to:
 - Decoder version reported by its README: `AVS3A_RMv3.3.1`.
 
 `SOURCE-INVENTORY.json` records the original path and SHA-256 for every copied
-source/header. `reference/` is prepared locally from the pinned source and is omitted from this upload package. This selection excludes
+source/header. `reference/` keeps these files unchanged. This selection excludes
 the upstream CLI entry point, prebuilt binaries, renderer, encoder entry point,
 and ArcSoft's unused proprietary `ASLOG.h`/`ASLOG.cpp`. Some common C files also
 contain encoder helper routines; they remain as required by the reference source
@@ -27,7 +28,8 @@ The historical `modelPath` function argument is unused in this pinned source.
 The app needs no separate `model.bin`, writable model directory, or model download.
 
 Huawei 2023 copyright and the UHD World Association Code Sharing Policy notices
-remain in the source. The policy linked by those source notices was retrieved from
+remain in the separately obtained reference source. The policy linked by those
+source notices was retrieved from
 <https://www.theuwa.com/UWA_Code_Sharing_Policy.pdf> and is retained verbatim as
 `UWA_Code_Sharing_Policy.pdf` (SHA-256
 `4bf111af7d109edfab4353cfa4cc2694f65563947b1bebfa7d86a8ea3534d99d`).
@@ -58,4 +60,3 @@ The builder makes one temporary source adaptation: it preserves the upstream
 implausible-latent clamp while removing its process-global diagnostic counters
 and desktop log-file writes. The unused debug file writer is omitted from the
 archive. The unchanged source remains in `reference/` and is hash-checked first.
-

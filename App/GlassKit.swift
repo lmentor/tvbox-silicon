@@ -412,7 +412,7 @@ extension View {
         #if os(tvOS)
         buttonStyle(TVPanelStyle(cornerRadius: 16, plate: true))
         #else
-        buttonStyle(LiftButtonStyle())
+        buttonStyle(LiftButtonStyle(scalesOnPress: false))
         #endif
     }
 
@@ -605,16 +605,22 @@ private struct PosterClip<S: Shape>: ViewModifier {
 
 /// Pointer-aware press and hover feedback for content cards.
 struct LiftButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { WithPerceptionTracking { LiftBody(configuration: configuration) } }
+    var scalesOnPress = true
+    func makeBody(configuration: Configuration) -> some View {
+        WithPerceptionTracking { LiftBody(configuration: configuration, scalesOnPress: scalesOnPress) }
+    }
     struct LiftBody: View {
         let configuration: ButtonStyleConfiguration
+        let scalesOnPress: Bool
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @State private var hovering = false
         var body: some View {
             WithPerceptionTracking {
                 configuration.label
-                    .opacity(configuration.isPressed ? 0.72 : (hovering ? 0.88 : 1))
-                    .animation(.appSmooth(duration: 0.22), value: hovering)
-                    .animation(.appSmooth(duration: 0.15), value: configuration.isPressed)
+                    .scaleEffect(configuration.isPressed && scalesOnPress && !reduceMotion ? 0.97 : 1)
+                    .opacity(configuration.isPressed ? (scalesOnPress && !reduceMotion ? 0.88 : 0.6) : (hovering ? 0.88 : 1))
+                    .animation(.appFade(duration: 0.15), value: hovering)
+                    .animation(reduceMotion ? .appFade(duration: 0.1) : .appPress(pressed: configuration.isPressed), value: configuration.isPressed)
                     #if !os(tvOS)
                     .onHover { hovering = $0 }
                     #endif
@@ -1426,12 +1432,15 @@ struct LoadingCard: View {
                     let speaks = elapsed >= appearAfter + Self.quiet
                     Group {
                         if speaks {
-                            card(progress(), elapsed: Int(elapsed)).transition(.opacity)
+                            card(progress(), elapsed: Int(elapsed))
                         } else if elapsed >= appearAfter {
-                            ProgressView().frame(maxWidth: maxWidth).padding(.vertical, 14).transition(.opacity)
+                            ProgressView().frame(maxWidth: maxWidth).padding(.vertical, 14)
                         }
                     }
-                    .animation(.appSmooth(duration: 0.3), value: speaks)
+                    // This is functional status, polled while playback or a
+                    // source is busy. Do not animate card insertion or height
+                    // changes through the surrounding page's transaction.
+                    .transaction { $0.animation = nil }
                 }
             }
         }
@@ -1468,8 +1477,6 @@ struct LoadingCard: View {
         .frame(maxWidth: maxWidth, alignment: .leading)
         .glassSurface(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .accessibilityElement(children: .combine)
-        .animation(.appSmooth(duration: 0.25), value: state.title)
-        .animation(.appSmooth(duration: 0.25), value: explains)
     }
 }
 

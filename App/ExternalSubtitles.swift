@@ -181,7 +181,7 @@ import UniformTypeIdentifiers
         show()
     }
 
-    func select(_ id: String?, target: Target = .primary) {
+    func select(_ id: String?, target: Target = .primary, remember: Bool = true) {
         automatic = false; intentRevision = UUID()
         if let id, !entries.contains(where: { $0.id == id && $0.document != nil }) { return }
         if target == .primary {
@@ -193,8 +193,8 @@ import UniformTypeIdentifiers
         }
         #if os(iOS)
         if let engine {
-            if target == .primary { engine.selectSubtitle(id: id ?? "no") }
-            else { engine.selectSecondarySubtitle(id: id ?? "no") }
+            if target == .primary { engine.selectSubtitle(id: id ?? "no", remember: remember) }
+            else { engine.selectSecondarySubtitle(id: id ?? "no", remember: remember) }
             show(); return
         }
         #endif
@@ -367,12 +367,18 @@ import UniformTypeIdentifiers
     /// The best file (the first, by `SubtitleMatch`) comes on once it has loaded, unless the video shows its own
     /// subtitles or the viewer chose. One that failed gives way to the next.
     private func chooseAutomatically() {
+        #if os(iOS)
+        if let engine, !engine.allowsAutomaticExternalSubtitle { return }
+        #endif
         guard automatic, let best = entries.first(where: { if case .failed = $0.state { false } else { true } }), best.document != nil else { return }
         automatic = false
         let active = generation, intent = intentRevision
         Task {
             guard await self.nativeShowing() != true, self.generation == active, self.selected == nil, self.intentRevision == intent else { return }
-            self.select(best.id)
+            #if os(iOS)
+            if let engine = self.engine, !engine.allowsAutomaticExternalSubtitle { return }
+            #endif
+            self.select(best.id, remember: false)
         }
     }
 

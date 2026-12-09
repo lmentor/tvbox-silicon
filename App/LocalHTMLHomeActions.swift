@@ -271,7 +271,7 @@ import TVCore
         }
         return byPage.count == 1 ? byPage[0] : nil
     }
-    /// Older aggregation records already hash their homepage and adapter work ID.
+    /// Older 测试 records already hash their homepage and adapter work ID.
     /// Recover that exact hash from the public original page, without guessing
     /// from whichever homepage happens to be selected now.
     private static func aggregationWorkIDs(_ input: String) -> [String] {

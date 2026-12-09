@@ -1,11 +1,13 @@
 #if os(iOS)
 import SwiftUI
 import Perception
+import TVCore
 
 struct SleepTimerPanel: View {
     var item: SleepTimerItem
     var offersEnd = true
     var close: () -> Void
+    @State private var customMinutes = ""
     private var timer: SleepTimer { .shared }
 
     var body: some View {
@@ -32,6 +34,11 @@ struct SleepTimerPanel: View {
                             timer.start(minutes: minutes)
                         }
                     }
+                    customDuration
+                }
+                if !customMinutes.isEmpty && PlaybackSleepSchedule.customMinutes(from: customMinutes) == nil {
+                    Text("请输入 1–1440 的整数分钟。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 if offersEnd {
                     choice(item.title, selected: timer.endsWithItem) { timer.stopAtEndOfItem() }
@@ -40,6 +47,36 @@ struct SleepTimerPanel: View {
             }
             .accessibilityIdentifier("sleepTimer.choices")
         }
+    }
+
+    private var customDuration: some View {
+        HStack(spacing: 4) {
+            TextField("自定义分钟", text: $customMinutes)
+                .textFieldStyle(.plain)
+                .keyboardType(.numberPad).submitLabel(.done)
+                .font(.subheadline).monospacedDigit()
+                .accessibilityLabel("自定义定时分钟")
+                .accessibilityIdentifier("sleepTimer.customMinutes")
+                .onSubmit(startCustomDuration)
+            Button(action: startCustomDuration) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.title3).frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(PlaybackSleepSchedule.customMinutes(from: customMinutes) == nil)
+            .accessibilityLabel("设置自定义定时")
+            .accessibilityIdentifier("sleepTimer.customConfirm")
+        }
+        .padding(.leading, 12)
+        .frame(minHeight: 44)
+        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func startCustomDuration() {
+        guard let minutes = PlaybackSleepSchedule.customMinutes(from: customMinutes) else { return }
+        timer.start(minutes: minutes)
+        close()
     }
 
     private func choice(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {

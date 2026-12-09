@@ -22,14 +22,26 @@ public struct JarReport: Sendable {
     }
 }
 
-/// Inspects plugin archives at the experimental interpreter boundary.
-/// Inspection does not establish JVM/CatVod/Android compatibility.
+/// This actor owns the experimental interpreter boundary. A successful probe
+/// validates DEX execution only, not arbitrary JVM/CatVod/Android compatibility.
 public actor JarRuntime {
     public init() {}
     public func inspect(_ data: Data) -> JarReport {
         let started = ContinuousClock.now
         let report = data.withUnsafeBytes { raw in
             JarReport(tv_jar_inspect(raw.bindMemory(to: UInt8.self).baseAddress, raw.count))
+        }
+        Diagnostics.shared.record(report.status == 0 ? .info : .error, "jar.dex", "status=\(report.status) bytes=\(data.count) duration=\(started.duration(to: .now)) detail=\(report.message)")
+        return report
+    }
+    public func runStaticInt(_ data: Data, className: String, method: String) -> JarReport {
+        let started = ContinuousClock.now
+        let report = data.withUnsafeBytes { raw in
+            className.withCString { className in
+                method.withCString { method in
+                    JarReport(tv_jar_run_static_int(raw.bindMemory(to: UInt8.self).baseAddress, raw.count, className, method))
+                }
+            }
         }
         Diagnostics.shared.record(report.status == 0 ? .info : .error, "jar.dex", "status=\(report.status) bytes=\(data.count) duration=\(started.duration(to: .now)) detail=\(report.message)")
         return report

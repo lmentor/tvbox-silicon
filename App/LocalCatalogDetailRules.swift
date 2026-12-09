@@ -30,10 +30,10 @@ enum LocalCatalogDetailRules {
         let selected = Array(items[start..<min(start + groupSize, items.count)])
         return descending ? selected.filter { !$0.extra }.reversed() + selected.filter(\.extra) : selected
     }
-    static func episodeRange(_ numbers: [Int]) -> String {
+    static func episodeRange(_ numbers: [Int], separator: String = "–") -> String {
         let sorted = Set(numbers).sorted()
         guard let first = sorted.first, let last = sorted.last else { return "" }
-        if sorted.count > 1 && last - first == sorted.count - 1 { return "\(first)–\(last)" }
+        if sorted.count > 1 && last - first == sorted.count - 1 { return "\(first)\(separator)\(last)" }
         return sorted.map(String.init).joined(separator: "、")
     }
     static func date(_ value: String) -> Date? {

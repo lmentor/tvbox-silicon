@@ -10,7 +10,7 @@ struct CompactPlayerCastingPanel: View {
     let channel: Channel
     let session: PlaybackSession
     let browser: PlayOnBrowser
-    let sent: (String) -> Void
+    let sent: (String, String?) -> Void
     @Environment(Store.self) private var store
     @State private var sending: String?
     @State private var issue: String?
@@ -36,6 +36,36 @@ struct CompactPlayerCastingPanel: View {
                         }.buttonStyle(.plain).disabled(sending != nil)
                     }
                 }
+                Divider()
+                HStack {
+                    Text("电视（DLNA 投屏）").font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    if CastController.shared.searching { ProgressView() }
+                    Button { CastController.shared.refresh(force: true) } label: { Image(systemName: "arrow.clockwise") }
+                        .disabled(CastController.shared.searching || sending != nil)
+                        .accessibilityLabel("重新搜索电视")
+                }
+                if CastController.shared.devices.isEmpty {
+                    Text(CastController.shared.searching ? "正在查找同一网络的电视…" : "未发现电视。请开启电视的 DLNA 投屏功能，连接同一 Wi-Fi，并允许映匣访问本地网络。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(CastController.shared.devices) { device in
+                    WithPerceptionTracking {
+                        Button { send(to: device) } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "tv")
+                                Text(device.name).lineLimit(1)
+                                Spacer(minLength: 4)
+                                if sending == device.id { ProgressView() }
+                                else { Image(systemName: "chevron.right").font(.caption) }
+                            }.frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                        }.buttonStyle(.plain).disabled(sending != nil || !session.engine.isReady)
+                    }
+                }
+                if CastController.shared.multicastBlocked {
+                    Text("当前搜索使用单播，部分电视可能不会回应。请确认电视已开启投屏接收后重新搜索。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if let issue { Text(issue).font(.caption).foregroundStyle(.orange).accessibilityIdentifier("player.cast.error") }
                 Divider()
                 Label("AirPlay 视频投屏", systemImage: "rectangle.on.rectangle").font(.system(size: 13, weight: .semibold))
@@ -55,7 +85,7 @@ struct CompactPlayerCastingPanel: View {
                     Spacer(minLength: 0)
                 }
             }
-            .onAppear { refreshDisplay() }
+            .onAppear { refreshDisplay(); CastController.shared.refresh() }
             .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in refreshDisplay() }
             .onReceive(NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)) { _ in refreshDisplay() }
             .onDisappear { work?.cancel() }
@@ -73,11 +103,34 @@ struct CompactPlayerCastingPanel: View {
         work = Task {
             defer { sending = nil; work = nil }
             do {
+                _ = await CastController.shared.stop()
+                try Task.checkCancellation()
                 let reply = try await PlayOnBrowser.send(request, to: receiver)
                 try Task.checkCancellation()
                 guard session.activeChannelID == identity else { return }
-                if reply.accepted { sent(receiver.name) }
+                if reply.accepted { sent(receiver.name, nil) }
                 else { issue = reply.message ?? "接收设备未接受播放请求，请确认它能打开当前来源。" }
+            } catch {
+                if !Task.isCancelled { issue = error.localizedDescription }
+            }
+        }
+    }
+    private func send(to device: DLNADevice) {
+        guard sending == nil else { return }
+        let identity = session.activeChannelID, media = session.engine.mediaID
+        let playing = session.castChannel ?? channel
+        let show = store.catalog(for: channel)?.video.name ?? ""
+        let title = show.isEmpty || playing.name.contains(show) ? playing.name : show + " · " + playing.name
+        let position = session.isLive ? nil : session.position
+        sending = device.id; issue = nil
+        work = Task {
+            defer { sending = nil; work = nil }
+            do {
+                try await CastController.shared.cast(playing, title: title, from: position, to: device)
+                guard !Task.isCancelled, session.activeChannelID == identity, session.engine.mediaID == media else {
+                    _ = await CastController.shared.stop(); return
+                }
+                sent(device.name, device.id)
             } catch {
                 if !Task.isCancelled { issue = error.localizedDescription }
             }
@@ -227,6 +280,7 @@ struct PlayerAspectPanel: View {
                             guard let w = Double(width), let h = Double(height), PlayerVideoAspect.valid(width: w, height: h) else {
                                 issue = "宽高须大于 0 且不超过 10000，比例须在 1:10000 到 10:1 之间。"; return
                             }
+                            dismissAppKeyboard()
                             value = PlayerVideoAspect(mode: .custom, customWidth: w, customHeight: h); close()
                         }.buttonStyle(.borderedProminent)
                     }
@@ -429,11 +483,19 @@ struct CompactSubtitleAddressPanel: View {
             Button(action: back) { Label("返回字幕轨道", systemImage: "chevron.left").playerControlTarget() }.buttonStyle(.plain)
             TextField("https://example.com/subtitles.srt", text: $address)
                 .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                .textFieldStyle(LocalGlassTextFieldStyle()).accessibilityIdentifier("player.subtitle.address")
+                .textFieldStyle(LocalGlassTextFieldStyle()).submitLabel(.go).onSubmit(addSubtitle)
+                .accessibilityIdentifier("player.subtitle.address")
             Text("支持 SRT、VTT、ASS 和 SSA 字幕地址。").font(.caption).foregroundStyle(.secondary)
-            Button("添加字幕") { subtitles.add(address: address); back() }
+            Button("添加字幕", action: addSubtitle)
                 .buttonStyle(.borderedProminent).disabled(!valid).accessibilityIdentifier("player.subtitle.address.add")
         }
+    }
+
+    private func addSubtitle() {
+        guard valid else { return }
+        dismissAppKeyboard()
+        subtitles.add(address: address)
+        back()
     }
 }
 

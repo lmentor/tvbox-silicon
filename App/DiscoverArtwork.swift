@@ -17,45 +17,125 @@ struct DiscoverPaint: @unchecked Sendable {
 
 actor DiscoverPainter {
     static let shared = DiscoverPainter()
-    private let context = CIContext(options: [.cacheIntermediates: false])
+    private nonisolated let renderer = DiscoverPaintRenderer()
     private var cache: [String: DiscoverPaint] = [:]
     private var order: [String] = []
-    private var pending: [String: Task<DiscoverPaint?, Never>] = [:]
+    private var cachedBytes = 0
+    private let byteLimit = 32 * 1024 * 1024
+    private struct Pending {
+        let id: UUID
+        let url: URL
+        let headers: [String: String]
+        let soft: Bool
+        var task: Task<Void, Never>?
+        var waiters: [UUID: CheckedContinuation<DiscoverPaint?, Never>]
+    }
+    private var pending: [String: Pending] = [:]
+    private var queued: [(key: String, id: UUID)] = []
+    private var running = 0
 
-    /// `headers` for a source's poster; `soft` blurs the whole cover, for a poster standing in for a backdrop (Watch Now's
-    /// Up Next), whose sharp half would show its low resolution at the size of the screen.
+    /// Shared visible artwork owns at most two render/download jobs. Abandoned
+    /// hero/detail requests release their waiter immediately, including while
+    /// ImageIO/CoreImage is finishing an uncancellable native operation.
     func paint(_ source: URL, headers: [String: String] = [:], soft: Bool = false) async -> DiscoverPaint? {
+        guard !Task.isCancelled else { return nil }
         let source = TMDBServiceSettings.artworkURL(source)
-        let key = (soft ? "soft|" : "") + source.absoluteString
-        if let cached = cache[key] { return cached }
-        if let task = pending[key] { return await task.value }
-        // The rails use w500; the full-width cover needs enough pixels for the phone's display.
         let url = ["images.tmdb.org", "image.tmdb.org"].contains(source.host ?? "")
             ? URL(string: source.absoluteString.replacingOccurrences(of: "/w500/", with: "/w1280/").replacingOccurrences(of: "/w780/", with: "/w1280/")) ?? source : source
-        let task = Task { await self.render(url, headers: headers, soft: soft) }
-        pending[key] = task
-        let result = await task.value
-        pending[key] = nil
-        if let result {
-            cache[key] = result
-            order.append(key)
-            if order.count > 12 { cache.removeValue(forKey: order.removeFirst()) }
+        let headerKey = headers.sorted { $0.key < $1.key }.map { [$0.key, $0.value] }
+        let key = (soft ? "soft|" : "") + url.absoluteString + "|" +
+            ((try? JSONEncoder().encode(headerKey))?.base64EncodedString() ?? "")
+        if let cached = cache[key] {
+            order.removeAll { $0 == key }; order.append(key)
+            return cached
         }
-        return result
+        let waiter = UUID()
+        return await withTaskCancellationHandler {
+            let result: DiscoverPaint? = await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(returning: nil); return }
+                if var request = pending[key] {
+                    request.waiters[waiter] = continuation
+                    pending[key] = request
+                } else {
+                    let id = UUID()
+                    pending[key] = Pending(id: id, url: url, headers: headers, soft: soft,
+                                           task: nil, waiters: [waiter: continuation])
+                    queued.append((key, id))
+                    startQueued()
+                }
+            }
+            return Task.isCancelled ? nil : result
+        } onCancel: {
+            Task { await self.cancel(key, waiter: waiter) }
+        }
     }
 
-    private func render(_ url: URL, headers: [String: String], soft: Bool) async -> DiscoverPaint? {
+    private func cancel(_ key: String, waiter: UUID) {
+        guard var request = pending[key], let continuation = request.waiters.removeValue(forKey: waiter) else { return }
+        continuation.resume(returning: nil)
+        if request.waiters.isEmpty {
+            pending[key] = nil
+            request.task?.cancel()
+            queued.removeAll { $0.id == request.id }
+        } else { pending[key] = request }
+    }
+
+    private func startQueued() {
+        while running < 2, !queued.isEmpty {
+            let next = queued.removeFirst()
+            guard var request = pending[next.key], request.id == next.id else { continue }
+            let url = request.url, headers = request.headers, soft = request.soft
+            running += 1
+            request.task = Task.detached(priority: .utility) {
+                let result = await self.render(url, headers: headers, soft: soft)
+                await self.finish(next.key, id: next.id, result: result)
+            }
+            pending[next.key] = request
+        }
+    }
+
+    private func finish(_ key: String, id: UUID, result: DiscoverPaint?) {
+        running -= 1
+        defer { startQueued() }
+        guard let request = pending[key], request.id == id else { return }
+        pending[key] = nil
+        if let result {
+            let bytes = result.image.bytesPerRow * result.image.height
+            if bytes <= byteLimit {
+                while !order.isEmpty && (order.count >= 12 || cachedBytes > byteLimit - bytes) {
+                    if let removed = cache.removeValue(forKey: order.removeFirst()) {
+                        cachedBytes -= removed.image.bytesPerRow * removed.image.height
+                    }
+                }
+                cache[key] = result; order.append(key); cachedBytes += bytes
+            }
+        }
+        for continuation in request.waiters.values { continuation.resume(returning: result) }
+    }
+
+    private nonisolated func render(_ url: URL, headers: [String: String], soft: Bool) async -> DiscoverPaint? {
+        await renderer.render(url, headers: headers, soft: soft)
+    }
+}
+
+/// CIContext supports concurrent rendering; its immutable owner is shared by
+/// the two bounded workers, outside the scheduler actor and the main actor.
+private final class DiscoverPaintRenderer: @unchecked Sendable {
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    func render(_ url: URL, headers: [String: String], soft: Bool) async -> DiscoverPaint? {
         var request = URLRequest(url: url)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard !Task.isCancelled, let (data, response) = try? await URLSession.shared.data(for: request),
+              !Task.isCancelled,
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 1600,
                 kCGImageSourceShouldCacheImmediately: true,
               ] as CFDictionary) else { return nil }
+        guard !Task.isCancelled else { return nil }
         let rgb = palette(decoded)
         let image = CIImage(cgImage: decoded)
         let rect = image.extent
@@ -74,7 +154,8 @@ actor DiscoverPainter {
             "inputColor1": tint,
         ])!.outputImage!.cropped(to: rect)
         let composited = fade.composited(over: progressive)
-        guard let result = context.createCGImage(composited, from: rect) else { return nil }
+        guard !Task.isCancelled, let result = context.createCGImage(composited, from: rect),
+              !Task.isCancelled else { return nil }
         return DiscoverPaint(image: result, red: rgb.0, green: rgb.1, blue: rgb.2)
     }
 

@@ -124,7 +124,9 @@ public enum CatPawOpen {
         #endif
         let sites = siteEntries(config, bundle: bundle)
         guard !sites.isEmpty else { throw TVError.unsupported(L10n.text("This CatPawOpen bundle lists no video sources.")) }
-        return try Subscription.parse(JSONEncoder().encode(["sites": JSONValue.array(sites)]), origin: origin)
+        return try Subscription.parse(JSONEncoder().encode([
+            "sites": JSONValue.array(sites), "yingxiaCatPawCatalogVersion": .number(1),
+        ]), origin: origin)
         #else
         throw TVError.unsupported(L10n.text("This device can't run CatPawOpen sources."))
         #endif

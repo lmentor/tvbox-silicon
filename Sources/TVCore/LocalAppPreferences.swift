@@ -13,6 +13,8 @@ public enum LocalAppearance: String, Codable, CaseIterable, Identifiable, Sendab
 
 public enum LocalDockPreferences {
     public static let history = "local.dock.showHistory"
+    public static let following = "local.dock.showFollowing"
     public static let live = "local.dock.showLive"
     public static let music = "local.dock.showMusic"
+    public static let reading = "local.dock.showReading"
 }

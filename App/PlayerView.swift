@@ -120,9 +120,6 @@ struct PlaybackView: View {
             #endif
             #if !os(tvOS)
             .onContinuousHover { phase in
-                #if DEBUG && os(iOS)
-                Diagnostics.shared.record(.debug, "player.chrome", "event=hover phase=\(String(describing: phase)) visible=\(chromeVisible)")
-                #endif
                 poke()
             }
             #if os(iOS)
@@ -290,9 +287,6 @@ struct PlaybackView: View {
     #endif
 
     private func poke() {
-        #if DEBUG && os(iOS)
-        Diagnostics.shared.record(.debug, "player.chrome", "event=poke visible=\(chromeVisible) shown=\(showsChrome) quiet=\(quietStart) paused=\(session.paused)")
-        #endif
         #if os(iOS)
         quietStart = false
         #endif
@@ -312,9 +306,6 @@ struct PlaybackView: View {
     }
 
     private func scheduleHide() {
-        #if DEBUG && os(iOS)
-        Diagnostics.shared.record(.debug, "player.chrome", "event=schedule-hide shown=\(showsChrome) paused=\(session.paused)")
-        #endif
         hideTask?.cancel()
         #if os(iOS)
         // The controls stay while paused, and while VoiceOver runs, which can't reach controls that have faded out;
@@ -326,9 +317,6 @@ struct PlaybackView: View {
         #endif
         hideTask = Task {
             try? await Task.sleep(for: .seconds(delay))
-            #if DEBUG && os(iOS)
-            Diagnostics.shared.record(.debug, "player.chrome", "event=hide-deadline cancelled=\(Task.isCancelled) visible=\(chromeVisible)")
-            #endif
             if !Task.isCancelled { withAnimation(.appSmooth(duration: 0.3)) { showsChrome = false } }
         }
     }
@@ -340,9 +328,6 @@ struct PlaybackView: View {
 
     /// Back always closes the independent player and returns to its presenting detail page.
     private func exit() {
-        #if DEBUG
-        Diagnostics.shared.record(.debug, "player.chrome", "event=exit pip=\(session.pictureInPictureActive) media=\(session.engine.mediaID != nil)")
-        #endif
         if !session.pictureInPictureActive { session.stop(); store.playing = nil }
         dismiss()
     }
@@ -356,9 +341,6 @@ struct PlaybackView: View {
 
     /// A tap on the picture shows the controls, or hides them at once.
     private func toggleChrome() {
-        #if DEBUG
-        Diagnostics.shared.record(.debug, "player.chrome", "event=toggle visible=\(chromeVisible) shown=\(showsChrome) quiet=\(quietStart)")
-        #endif
         guard showsChrome, !quietStart else { return poke() }
         hideTask?.cancel()
         withAnimation(.appSmooth(duration: 0.25)) { showsChrome = false }
@@ -366,9 +348,6 @@ struct PlaybackView: View {
 
     /// The seek bar is held: the controls stay until it is let go, then count down again.
     private func holdChrome(_ holding: Bool) {
-        #if DEBUG
-        Diagnostics.shared.record(.debug, "player.chrome", "event=hold holding=\(holding) visible=\(chromeVisible)")
-        #endif
         chromeHeld = holding
         if holding { showsChrome = true; hideTask?.cancel() } else { scheduleHide() }
     }
@@ -478,7 +457,7 @@ extension PlaybackWaitContent {
         let catalog = store.catalog(for: channel)
         let artwork = PlaybackArtwork(poster: catalog?.video.poster ?? channel.historyContext?.poster,
                                       headers: catalog?.video.posterHeaders ?? channel.historyContext?.posterHeaders ?? [:])
-        let resume = channel.resumePosition, hint = linesHint && catalog != nil
+        let resume = session.isLive ? nil : channel.resumePosition, hint = linesHint && catalog != nil
         return PlaybackWaitContent(artwork: artwork, starting: starting, showsWords: session.error == nil, appearAfter: starting ? 0.6 : 1.5) { [session] elapsed in
             session.wait(elapsed: elapsed, resume: resume, linesHint: hint)
         }

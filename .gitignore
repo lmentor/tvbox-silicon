@@ -84,3 +84,19 @@ coverage/
 .mypy_cache/
 .ruff_cache/
 *.tsbuildinfo
+
+# Keep source exports free of runtime harnesses and local build intermediates.
+/Services/cloud-review/
+/Runtime/NodeHost/fixtures/
+/Runtime/JavaHost/
+/Vendor/DexRuntime/
+/Scripts/stress-*
+/Scripts/prepare-ios-*-fixtures.py
+/Scripts/*simulator*
+/Scripts/*harness*
+*.java
+*.jfr
+*.xcframework/
+*.framework/
+/Vendor/KSPlayer/Package.swift
+/website/scripts/readme-images.mjs

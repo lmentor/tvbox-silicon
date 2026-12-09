@@ -593,14 +593,14 @@ struct MusicSettingsView: View {
                         }
                     }
                     #if os(iOS)
-                    MusicLXSourcesSection(model: lxSourceModel) {
+                    MusicLXSourcesSection(model: lxSourceModel) { replacing in
                         guard !importingLX, !importingExtension else { return }
-                        lxSourceModel.pickerRequested()
+                        lxSourceModel.pickerRequested(replacing: replacing)
                         importingLX = true
                     }
-                    MusicExtensionsSection(model: extensionModel) {
+                    MusicExtensionsSection(model: extensionModel) { replacing in
                         guard !importingLX, !importingExtension else { return }
-                        extensionModel.pickerRequested()
+                        extensionModel.pickerRequested(replacing: replacing)
                         importingExtension = true
                     }
                     #else
@@ -609,6 +609,13 @@ struct MusicSettingsView: View {
                     #endif
                 }
                 #if os(iOS)
+                .onAppear {
+                    lxSourceModel.changed = { [store] in store.music.sourcesChanged() }
+                    extensionModel.changed = { [store] in
+                        store.music.sourcesChanged(); store.musicSearch.refreshSources()
+                        Task { await store.musicBrowse.reload(.ext) }
+                    }
+                }
                 .localDocumentImporter(isPresented: $importingLX, kind: .javaScriptFile) { result in
                     switch result {
                     case .success(let selection): lxSourceModel.add(selection: selection)
@@ -761,9 +768,11 @@ struct MusicScrubber: View {
     private(set) var busy = false
     var message: String?
     var failed = false
+    private var replacingID: String?
+    var changed: () -> Void = {}
 
     static var note: String {
-        L10n.text("Scripts made for LX Music's custom sources. They are asked for a song's audio after the channels above, for QQ Music, NetEase Cloud Music, Kuwo and Migu songs. Yingxia includes none: add only sources you trust.")
+        "洛雪音乐自定义源用于解析 QQ、网易、酷狗、酷我和咪咕歌曲。支持脚本地址或音源清单地址，更新会保留原有设置。"
     }
 
     func add(address text: String) {
@@ -772,7 +781,49 @@ struct MusicScrubber: View {
         guard let url = URL(string: trimmed), url.host() != nil, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             report(TVError.invalidURL); return
         }
-        run { try await LXSourceLibrary.shared.add(script: LXSourceLibrary.download(url), origin: url) }
+        guard !busy else { return }
+        let revision: UUID
+        do { revision = try LXSourceLibrary.shared.importRevision() } catch { report(error); return }
+        busy = true; failed = false; message = "正在读取在线音源…"
+        Task {
+            defer { busy = false }
+            do {
+                let url = MusicSourceUpdates.canonicalURL(url)
+                let text = try await LXSourceLibrary.download(url)
+                if let entries = try MusicSourceUpdates.entries(in: text, relativeTo: url) {
+                    var successes = 0, failures: [String] = []
+                    for (index, entry) in entries.enumerated() {
+                        message = "正在导入 \(index + 1) / \(entries.count)：\(entry.name)…"
+                        do {
+                            let script = try await LXSourceLibrary.download(entry.url)
+                            let subscription = MusicSourceSubscription(url: url, entryID: entry.id, name: entry.name)
+                            let existing = LXSourceLibrary.shared.sources.first {
+                                ($0.subscription?.url == url && $0.subscription?.entryID == entry.id) || $0.origin == entry.url
+                            }
+                            if let existing { _ = try await LXSourceLibrary.shared.replace(existing.id, script: script, origin: entry.url, subscription: subscription, expectedRevision: revision) }
+                            else { _ = try await LXSourceLibrary.shared.add(script: script, origin: entry.url, subscription: subscription, expectedRevision: revision) }
+                            successes += 1
+                        } catch {
+                            if error is CancellationError { throw error }
+                            failures.append(entry.name + "：" + error.localizedDescription)
+                        }
+                        sources = LXSourceLibrary.shared.sources
+                    }
+                    failed = !failures.isEmpty
+                    message = "已导入或更新 \(successes) 个音源" + (failures.isEmpty ? "。" : "，失败 \(failures.count) 个。\n" + failures.joined(separator: "\n"))
+                } else {
+                    if let existing = LXSourceLibrary.shared.sources.first(where: { $0.origin == url }) {
+                        _ = try await LXSourceLibrary.shared.replace(existing.id, script: text, origin: url, subscription: existing.subscription, expectedRevision: revision)
+                        message = "音源已更新。"
+                    } else {
+                        let source = try await LXSourceLibrary.shared.add(script: text, origin: url, expectedRevision: revision)
+                        message = L10n.text("Added “%@”.", source.info.name)
+                    }
+                    sources = LXSourceLibrary.shared.sources
+                }
+                changed()
+            } catch { report(error) }
+        }
     }
 
     func add(file: URL) {
@@ -782,6 +833,12 @@ struct MusicScrubber: View {
 
     func add(selection: LocalDocumentSelection) {
         guard !busy else { selection.release(); return }
+        let revision: UUID
+        do { revision = try LXSourceLibrary.shared.importRevision() } catch { selection.release(); report(error); return }
+        let replacement = replacingID; replacingID = nil
+        guard replacement == nil || selection.urls.count == 1 else {
+            selection.release(); report(TVError.unsupported("更新音源时请选择一个替换脚本。")); return
+        }
         busy = true; failed = false
         Task {
             defer { busy = false }
@@ -795,24 +852,28 @@ struct MusicScrubber: View {
                 self.message = "正在验证 \(index + 1) / \(selection.urls.count)：「\(filename)」…"
                 Diagnostics.shared.record(.info, "music", "lx file read bytes=\(data.count); initializing")
                 await Task.yield()
-                let source = try await LXSourceLibrary.shared.add(script: script, origin: nil)
+                let source: LXSource
+                if let replacement { source = try await LXSourceLibrary.shared.replace(replacement, script: script, origin: nil, expectedRevision: revision) }
+                else { source = try await LXSourceLibrary.shared.add(script: script, origin: nil, expectedRevision: revision) }
                 self.sources = LXSourceLibrary.shared.sources
-                return L10n.text("Added “%@”.", source.info.name)
+                return replacement == nil ? L10n.text("Added “%@”.", source.info.name) : "已更新「\(source.info.name)」。"
             }
             sources = LXSourceLibrary.shared.sources
             failed = report.failureCount > 0
             message = report.message
+            if report.successCount > 0 { changed() }
         }
     }
 
-    func pickerRequested() { failed = false; message = "正在打开文件选择器…" }
-    func pickerFailed(_ error: Error) { report(error) }
-    func pickerCancelled() { guard !busy else { return }; failed = false; message = "已取消文件选择" }
+    func pickerRequested(replacing id: String? = nil) { replacingID = id; failed = false; message = "正在打开文件选择器…" }
+    func pickerFailed(_ error: Error) { replacingID = nil; report(error) }
+    func pickerCancelled() { guard !busy else { return }; replacingID = nil; failed = false; message = "已取消文件选择" }
 
     func enabled(_ source: LXSource) -> Binding<Bool> {
         Binding(get: { self.sources.first { $0.id == source.id }?.enabled ?? false }, set: { on in
             LXSourceLibrary.shared.setEnabled(source.id, on)
             self.sources = LXSourceLibrary.shared.sources
+            self.changed()
         })
     }
 
@@ -820,13 +881,24 @@ struct MusicScrubber: View {
         LXSourceLibrary.shared.remove(source.id)
         sources = LXSourceLibrary.shared.sources
         message = nil
+        changed()
+    }
+
+    func refresh(_ source: LXSource) {
+        run(progress: "正在更新并验证音源…", updating: true) { try await LXSourceLibrary.shared.refresh(source.id) }
+    }
+    func move(_ id: String, onto target: String) {
+        LXSourceLibrary.shared.move(id, onto: target); sources = LXSourceLibrary.shared.sources; changed()
+    }
+    func pin(_ source: LXSource) {
+        LXSourceLibrary.shared.setPinned(source.id, !source.isPinned); sources = LXSourceLibrary.shared.sources; changed()
     }
 
     static func detail(_ source: LXSource) -> String {
         ([source.info.version] + [source.platforms.map(\.name).joined(separator: ", ")]).filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    private func run(progress: String = "正在加载并验证脚本…", _ work: @escaping @MainActor () async throws -> LXSource) {
+    private func run(progress: String = "正在加载并验证脚本…", updating: Bool = false, _ work: @escaping @MainActor () async throws -> LXSource) {
         guard !busy else { return }
         busy = true; message = progress; failed = false
         Task {
@@ -835,7 +907,8 @@ struct MusicScrubber: View {
             do {
                 let source = try await work()
                 sources = LXSourceLibrary.shared.sources
-                message = L10n.text("Added “%@”.", source.info.name)
+                message = updating ? "已更新「\(source.info.name)」。" : L10n.text("Added “%@”.", source.info.name)
+                changed()
             } catch { report(error) }
             busy = false
         }
@@ -877,31 +950,26 @@ struct MusicLXSourcesSection: View {
 struct MusicLXSourcesSection: View {
     #if os(iOS)
     let model: MusicLXSourcesModel
-    let importFile: () -> Void
+    let importFile: (String?) -> Void
     #else
     @State private var model = MusicLXSourcesModel()
     @State private var importing = false
     #endif
     @State private var address = ""
+    #if os(iOS)
+    @State private var reorderSession = LocalSettingsReorderSession()
+    #endif
     var body: some View {
         WithPerceptionTracking {
             Section {
-                ForEach(model.sources) { source in
-                    WithPerceptionTracking {
-                        HStack {
-                            Toggle(isOn: model.enabled(source)) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(source.info.name)
-                                    Text(MusicLXSourcesModel.detail(source)).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            .settingsSwitch()
-                            Button(role: .destructive) { model.remove(source) } label: { Image(systemName: "trash") }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel(L10n.text("Remove “%@”", source.info.name))
-                        }
-                    }
+                #if os(iOS)
+                LocalSettingsReorderList(validIDs: model.sources.map(\.id), enabled: !model.busy, session: $reorderSession,
+                    move: { model.move($0, onto: $1) }) {
+                    ForEach(model.sources) { source in sourceRow(source).localSettingsReorderRow(id: source.id) }
                 }
+                #else
+                ForEach(model.sources) { sourceRow($0) }
+                #endif
                 HStack {
                     TextField(L10n.text("Source address"), text: $address)
                         .autocorrectionDisabled()
@@ -919,7 +987,7 @@ struct MusicLXSourcesSection: View {
             } header: {
                 Text(L10n.text("LX Music Sources"))
             } footer: {
-                Text(MusicLXSourcesModel.note)
+                Text("长按左侧排序柄拖动调整优先级；置顶音源始终在前。在线音源可更新，本地音源可选择文件替换。\n" + MusicLXSourcesModel.note)
                 #if os(iOS)
                 Text("本地可多选 JavaScript 音源，选完后点“打开”。逐个验证导入，失败文件不影响其它文件。")
                 #endif
@@ -927,10 +995,43 @@ struct MusicLXSourcesSection: View {
         }
     }
 
+    private func sourceRow(_ source: LXSource) -> some View {
+        WithPerceptionTracking {
+            HStack(spacing: 8) {
+                #if os(iOS)
+                LocalSettingsReorderHandle(title: source.info.name, id: source.id, enabled: !model.busy, session: $reorderSession)
+                #endif
+                Toggle(isOn: model.enabled(source)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            if source.isPinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary) }
+                            Text(source.info.name)
+                        }
+                        Text(MusicLXSourcesModel.detail(source)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }.settingsSwitch()
+                Menu {
+                    if source.canUpdate { Button { model.refresh(source) } label: { Label("更新音源", systemImage: "arrow.clockwise") } }
+                    Button {
+                        #if os(iOS)
+                        importFile(source.id)
+                        #else
+                        model.pickerRequested(replacing: source.id); importing = true
+                        #endif
+                    } label: { Label("选择文件替换…", systemImage: "doc.badge.arrow.up") }
+                    Button { model.pin(source) } label: { Label(source.isPinned ? "取消置顶" : "置顶", systemImage: source.isPinned ? "pin.slash" : "pin") }
+                    Button(role: .destructive) { model.remove(source) } label: { Label("删除音源", systemImage: "trash") }
+                } label: { Image(systemName: "ellipsis.circle").frame(width: 36, height: 44) }
+                .buttonStyle(.borderless).disabled(model.busy)
+                .accessibilityLabel(source.info.name + "，音源操作")
+            }
+        }
+    }
+
     private var importButton: some View {
         Button {
             #if os(iOS)
-            importFile()
+            importFile(nil)
             #else
             importing = true
             #endif
@@ -967,6 +1068,7 @@ struct MusicLXSourcesSection: View {
     private(set) var busy = false
     var message: String?
     var failed = false
+    private var replacingID: String?
     /// Called after a change, to refresh the Music page's shelves.
     var changed: () -> Void = {}
 
@@ -980,7 +1082,49 @@ struct MusicLXSourcesSection: View {
         guard let url = URL(string: trimmed), url.host() != nil, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             report(TVError.invalidURL); return
         }
-        run { try await MusicExtensionLibrary.shared.add(script: MusicExtensionLibrary.download(url), origin: url) }
+        guard !busy else { return }
+        let revision: UUID
+        do { revision = try MusicExtensionLibrary.shared.importRevision() } catch { report(error); return }
+        busy = true; failed = false; message = "正在读取在线音源…"
+        Task {
+            defer { busy = false }
+            do {
+                let url = MusicSourceUpdates.canonicalURL(url)
+                let text = try await MusicExtensionLibrary.download(url)
+                if let entries = try MusicSourceUpdates.entries(in: text, relativeTo: url) {
+                    var successes = 0, failures: [String] = []
+                    for (index, entry) in entries.enumerated() {
+                        message = "正在导入 \(index + 1) / \(entries.count)：\(entry.name)…"
+                        do {
+                            let script = try await MusicExtensionLibrary.download(entry.url)
+                            let subscription = MusicSourceSubscription(url: url, entryID: entry.id, name: entry.name)
+                            let existing = MusicExtensionLibrary.shared.extensions.first {
+                                ($0.subscription?.url == url && $0.subscription?.entryID == entry.id) || $0.origin == entry.url
+                            }
+                            if let existing { _ = try await MusicExtensionLibrary.shared.replace(existing.id, script: script, origin: entry.url, subscription: subscription, expectedRevision: revision) }
+                            else { _ = try await MusicExtensionLibrary.shared.add(script: script, origin: entry.url, subscription: subscription, expectedRevision: revision) }
+                            successes += 1
+                        } catch {
+                            if error is CancellationError { throw error }
+                            failures.append(entry.name + "：" + error.localizedDescription)
+                        }
+                        items = MusicExtensionLibrary.shared.extensions
+                    }
+                    failed = !failures.isEmpty
+                    message = "已导入或更新 \(successes) 个音源" + (failures.isEmpty ? "。" : "，失败 \(failures.count) 个。\n" + failures.joined(separator: "\n"))
+                } else {
+                    if let existing = MusicExtensionLibrary.shared.extensions.first(where: { $0.origin == url }) {
+                        _ = try await MusicExtensionLibrary.shared.replace(existing.id, script: text, origin: url, subscription: existing.subscription, expectedRevision: revision)
+                        message = "音源已更新。"
+                    } else {
+                        let item = try await MusicExtensionLibrary.shared.add(script: text, origin: url, expectedRevision: revision)
+                        message = L10n.text("Added “%@”.", item.name)
+                    }
+                    items = MusicExtensionLibrary.shared.extensions
+                }
+                changed()
+            } catch { report(error) }
+        }
     }
 
     func add(file: URL) {
@@ -990,6 +1134,12 @@ struct MusicLXSourcesSection: View {
 
     func add(selection: LocalDocumentSelection) {
         guard !busy else { selection.release(); return }
+        let revision: UUID
+        do { revision = try MusicExtensionLibrary.shared.importRevision() } catch { selection.release(); report(error); return }
+        let replacement = replacingID; replacingID = nil
+        guard replacement == nil || selection.urls.count == 1 else {
+            selection.release(); report(TVError.unsupported("更新音源时请选择一个替换脚本。")); return
+        }
         busy = true; failed = false
         Task {
             defer { busy = false }
@@ -1003,9 +1153,11 @@ struct MusicLXSourcesSection: View {
                 self.message = "正在验证 \(index + 1) / \(selection.urls.count)：「\(filename)」…"
                 Diagnostics.shared.record(.info, "music", "musicExtension file read bytes=\(data.count); initializing")
                 await Task.yield()
-                let item = try await MusicExtensionLibrary.shared.add(script: script, origin: nil)
+                let item: MusicExtension
+                if let replacement { item = try await MusicExtensionLibrary.shared.replace(replacement, script: script, origin: nil, expectedRevision: revision) }
+                else { item = try await MusicExtensionLibrary.shared.add(script: script, origin: nil, expectedRevision: revision) }
                 self.items = MusicExtensionLibrary.shared.extensions
-                return L10n.text("Added “%@”.", item.name)
+                return replacement == nil ? L10n.text("Added “%@”.", item.name) : "已更新「\(item.name)」。"
             }
             items = MusicExtensionLibrary.shared.extensions
             failed = report.failureCount > 0
@@ -1014,9 +1166,9 @@ struct MusicLXSourcesSection: View {
         }
     }
 
-    func pickerRequested() { failed = false; message = "正在打开文件选择器…" }
-    func pickerFailed(_ error: Error) { report(error) }
-    func pickerCancelled() { guard !busy else { return }; failed = false; message = "已取消文件选择" }
+    func pickerRequested(replacing id: String? = nil) { replacingID = id; failed = false; message = "正在打开文件选择器…" }
+    func pickerFailed(_ error: Error) { replacingID = nil; report(error) }
+    func pickerCancelled() { guard !busy else { return }; replacingID = nil; failed = false; message = "已取消文件选择" }
 
     func enabled(_ item: MusicExtension) -> Binding<Bool> {
         Binding(get: { self.items.first { $0.id == item.id }?.enabled ?? false }, set: { on in
@@ -1033,11 +1185,23 @@ struct MusicLXSourcesSection: View {
         changed()
     }
 
+    func refresh(_ item: MusicExtension) {
+        run(progress: "正在更新并验证音源…", updating: true) { try await MusicExtensionLibrary.shared.refresh(item.id) }
+    }
+    func move(_ id: String, onto target: String) {
+        MusicExtensionLibrary.shared.move(id, onto: target); items = MusicExtensionLibrary.shared.extensions
+        changed()
+    }
+    func pin(_ item: MusicExtension) {
+        MusicExtensionLibrary.shared.setPinned(item.id, !item.isPinned); items = MusicExtensionLibrary.shared.extensions
+        changed()
+    }
+
     static func detail(_ item: MusicExtension) -> String {
         [item.version, item.summary].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    private func run(progress: String = "正在加载并验证脚本…", _ work: @escaping @MainActor () async throws -> MusicExtension) {
+    private func run(progress: String = "正在加载并验证脚本…", updating: Bool = false, _ work: @escaping @MainActor () async throws -> MusicExtension) {
         guard !busy else { return }
         busy = true; message = progress; failed = false
         Task {
@@ -1046,7 +1210,7 @@ struct MusicLXSourcesSection: View {
             do {
                 let item = try await work()
                 items = MusicExtensionLibrary.shared.extensions
-                message = L10n.text("Added “%@”.", item.name)
+                message = updating ? "已更新「\(item.name)」。" : L10n.text("Added “%@”.", item.name)
                 changed()
             } catch { report(error) }
             busy = false
@@ -1083,7 +1247,7 @@ struct MusicExtensionsSection: View {
                         address = ""
                     }
             }
-            .onAppear { model.changed = { [store] in Task { await store.musicBrowse.reload(.ext) } } }
+            .onAppear { model.changed = { [store] in store.music.sourcesChanged(); store.musicSearch.refreshSources(); Task { await store.musicBrowse.reload(.ext) } } }
         }
     }
 }
@@ -1092,32 +1256,26 @@ struct MusicExtensionsSection: View {
     @Environment(Store.self) private var store
     #if os(iOS)
     let model: MusicExtensionsModel
-    let importFile: () -> Void
+    let importFile: (String?) -> Void
     #else
     @State private var model = MusicExtensionsModel()
     @State private var importing = false
     #endif
     @State private var address = ""
+    #if os(iOS)
+    @State private var reorderSession = LocalSettingsReorderSession()
+    #endif
     var body: some View {
         WithPerceptionTracking {
             Section {
-                ForEach(model.items) { item in
-                    WithPerceptionTracking {
-                        HStack {
-                            Toggle(isOn: model.enabled(item)) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name)
-                                    let detail = MusicExtensionsModel.detail(item)
-                                    if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
-                                }
-                            }
-                            .settingsSwitch()
-                            Button(role: .destructive) { model.remove(item) } label: { Image(systemName: "trash") }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel(L10n.text("Remove “%@”", item.name))
-                        }
-                    }
+                #if os(iOS)
+                LocalSettingsReorderList(validIDs: model.items.map(\.id), enabled: !model.busy, session: $reorderSession,
+                    move: { model.move($0, onto: $1) }) {
+                    ForEach(model.items) { item in sourceRow(item).localSettingsReorderRow(id: item.id) }
                 }
+                #else
+                ForEach(model.items) { sourceRow($0) }
+                #endif
                 HStack {
                     TextField(L10n.text("Extension address"), text: $address)
                         .autocorrectionDisabled()
@@ -1135,19 +1293,52 @@ struct MusicExtensionsSection: View {
             } header: {
                 Text(L10n.text("Music Extensions"))
             } footer: {
-                Text(MusicExtensionsModel.note)
+                Text("长按左侧排序柄拖动调整搜索优先级；置顶音源始终在前。在线音源可更新，本地音源可选择文件替换。\n" + MusicExtensionsModel.note)
                 #if os(iOS)
                 Text("本地可多选 JavaScript 音乐扩展，选完后点“打开”。逐个验证导入，失败文件不影响其它文件。")
                 #endif
             }
-            .onAppear { model.changed = { [store] in Task { await store.musicBrowse.reload(.ext) } } }
+            .onAppear { model.changed = { [store] in store.music.sourcesChanged(); store.musicSearch.refreshSources(); Task { await store.musicBrowse.reload(.ext) } } }
+        }
+    }
+
+    private func sourceRow(_ item: MusicExtension) -> some View {
+        WithPerceptionTracking {
+            HStack(spacing: 8) {
+                #if os(iOS)
+                LocalSettingsReorderHandle(title: item.name, id: item.id, enabled: !model.busy, session: $reorderSession)
+                #endif
+                Toggle(isOn: model.enabled(item)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            if item.isPinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary) }
+                            Text(item.name)
+                        }
+                        Text(MusicExtensionsModel.detail(item)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }.settingsSwitch()
+                Menu {
+                    if item.canUpdate { Button { model.refresh(item) } label: { Label("更新音源", systemImage: "arrow.clockwise") } }
+                    Button {
+                        #if os(iOS)
+                        importFile(item.id)
+                        #else
+                        model.pickerRequested(replacing: item.id); importing = true
+                        #endif
+                    } label: { Label("选择文件替换…", systemImage: "doc.badge.arrow.up") }
+                    Button { model.pin(item) } label: { Label(item.isPinned ? "取消置顶" : "置顶", systemImage: item.isPinned ? "pin.slash" : "pin") }
+                    Button(role: .destructive) { model.remove(item) } label: { Label("删除音源", systemImage: "trash") }
+                } label: { Image(systemName: "ellipsis.circle").frame(width: 36, height: 44) }
+                .buttonStyle(.borderless).disabled(model.busy)
+                .accessibilityLabel(item.name + "，音源操作")
+            }
         }
     }
 
     private var importButton: some View {
         Button {
             #if os(iOS)
-            importFile()
+            importFile(nil)
             #else
             importing = true
             #endif

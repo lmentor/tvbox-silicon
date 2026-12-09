@@ -266,7 +266,7 @@ struct DiscoverDetailView: View {
                                         Button(L10n.text("Try Again")) { Task { await model.load(item) } }.padding(.horizontal, 20)
                                     }
                                     #if os(iOS)
-                                    LocalQuickSearchView(model: quickSearch, query: quickQuery, metadata: details)
+                                    LocalQuickSearchView(model: quickSearch, query: quickQuery, metadata: details, followItem: item)
                                         .padding(.horizontal, 20)
                                     #else
                                     if !seasons.isEmpty { episodes }

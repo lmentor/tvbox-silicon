@@ -14,8 +14,8 @@ public struct LocalSearchPreferences: Codable, Equatable, Sendable {
         public var title: String {
             switch self { case .default: "默认搜索"; case .contains: "模糊搜索"; case .exact: "精确搜索" }
         }
-        /// Compare the displayed title consistently without removing meaningful punctuation
-        /// or expanding synonyms. Canonically equivalent text and letter case match.
+        /// Compare both Chinese scripts without removing meaningful punctuation or
+        /// expanding synonyms. Canonically equivalent text and letter case match.
         public func accepts(_ title: String, keyword: String) -> Bool {
             guard self != .default else { return true }
             let title = Self.normalized(title), keyword = Self.normalized(keyword)
@@ -23,8 +23,7 @@ public struct LocalSearchPreferences: Codable, Equatable, Sendable {
             return self == .exact ? title == keyword : title.contains(keyword)
         }
         private static func normalized(_ text: String) -> String {
-            text.precomposedStringWithCompatibilityMapping
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            SearchKeyword.simplified(text)
                 .folding(options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
         }
     }
@@ -130,5 +129,18 @@ public struct LocalSearchPreferences: Codable, Equatable, Sendable {
     }
     public func save(config: Subscription, defaults: UserDefaults = .standard) {
         if let data = try? JSONEncoder().encode(normalized(for: config)) { defaults.set(data, forKey: Self.storageKey) }
+    }
+}
+
+/// Search sources generally index simplified Chinese. Keep one canonical query/cache
+/// identity and use traditional text only as an empty-result fallback for a source.
+public enum SearchKeyword {
+    public static func simplified(_ text: String) -> String {
+        let text = text.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? text
+    }
+    static func traditionalFallback(_ text: String) -> String? {
+        let value = text.applyingTransform(StringTransform("Simplified-Traditional"), reverse: false) ?? text
+        return value == text ? nil : value
     }
 }

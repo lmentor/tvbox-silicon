@@ -157,7 +157,8 @@ struct CompactPlayerQueuePanel: View {
             Button { locate(value, catalog: catalog) } label: {
                 Image(systemName: "scope").playerControlTarget()
             }.buttonStyle(CompactPlayerControlStyle()).disabled(value.current == nil).accessibilityLabel("定位到当前")
-            TextField("搜索当前线路剧集…", text: $query).textFieldStyle(LocalGlassTextFieldStyle())
+            TextField("搜索当前线路剧集…", text: $query)
+                .textFieldStyle(LocalGlassTextFieldStyle()).submitLabel(.search).onSubmit(dismissAppKeyboard)
                 .frame(minWidth: 60)
                 .autocorrectionDisabled().textInputAutocapitalization(.never).accessibilityLabel("搜索剧集")
           }

@@ -67,6 +67,7 @@ private struct LocalFixedHomePicker: View {
         case .site(let source, _): initial = source.python ? .python : .sites
         case .html: initial = .html
         case .manga: initial = MangaStore.shared.repositories.isEmpty ? .sites : .manga
+        case .telegram: initial = .telegram
         default: initial = .sites
         }
         _kind = State(initialValue: initial)
@@ -80,6 +81,7 @@ private struct LocalFixedHomePicker: View {
                     Text("python").tag(LocalHomeSourceKind.python)
                     Text("html").tag(LocalHomeSourceKind.html)
                     if !manga.repositories.isEmpty { Text("漫画").tag(LocalHomeSourceKind.manga) }
+                    Text("TG视频").tag(LocalHomeSourceKind.telegram)
                 }
                 .pickerStyle(.segmented)
                 TextField("筛选名称", text: $query)
@@ -109,7 +111,9 @@ private struct LocalFixedHomePicker: View {
 
     private var targets: [LocalHomeActionTarget] {
         let values: [LocalHomeActionTarget]
-        if kind == .manga {
+        if kind == .telegram {
+            values = [.telegram(id: nil, title: "TG视频")] + TelegramLibrary.shared.records.map { .telegram(id: $0.id, title: $0.title) }
+        } else if kind == .manga {
             values = manga.sources.filter { source in manga.listedSources.contains { $0.key == source.key } }
                 .map { .manga(key: $0.key, title: $0.name) }
         } else if kind == .html {
@@ -146,6 +150,7 @@ private struct LocalFixedHomePicker: View {
         case (.site(let source, _), .site(let saved, _)): source == saved
         case (.html(let id, _), .html(let savedID, _)): id == savedID
         case (.manga(let key, _), .manga(let savedKey, _)): key == savedKey
+        case (.telegram(let id, _), .telegram(let savedID, _)): id == savedID
         default: false
         }
     }

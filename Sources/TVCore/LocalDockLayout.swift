@@ -55,15 +55,17 @@ public enum LocalDockLayout {
         let minimumButtons = CGFloat(count) * 44
         let gaps = CGFloat(count - 2)
         let stacked = containerWidth < minimumButtons + 12
-        let regular = stacked || containerWidth >= minimumButtons + 2 * horizontalPadding + 4 * groupPadding + gaps * 4 + 12
-        let compact = !regular && containerWidth >= minimumButtons + 12 + 4 * groupPadding + gaps + 4
+        let rowCount = stacked ? max(mainCount, accessoryCount) : count
+        let rowGaps = stacked ? CGFloat(rowCount - 1) : gaps
+        let rowButtons = CGFloat(rowCount) * 44
+        let innerGroups: CGFloat = stacked ? 2 : 4
+        let regular = containerWidth >= rowButtons + 2 * horizontalPadding + innerGroups * groupPadding + rowGaps * 4 + (stacked ? 0 : 12)
+        let compact = !regular && containerWidth >= rowButtons + 12 + innerGroups * groupPadding + rowGaps + (stacked ? 0 : 4)
         let outer: CGFloat = regular ? horizontalPadding : compact ? 6 : 2
         let inner: CGFloat = regular || compact ? groupPadding : 1
         let buttonSpacing: CGFloat = regular ? 4 : compact ? 1 : 0
         let groupSpacing: CGFloat = regular ? 12 : 4
-        let rowCount = stacked ? max(mainCount, accessoryCount) : count
         let overhead = 2 * outer + (stacked ? 2 * inner : 4 * inner + groupSpacing)
-        let rowGaps = stacked ? CGFloat(rowCount - 1) : gaps
         let buttonWidth = max(0, min(50, (containerWidth - overhead - rowGaps * buttonSpacing) / CGFloat(rowCount)))
         return Metrics(containerWidth: containerWidth, mainCount: mainCount, accessoryCount: accessoryCount,
                        buttonWidth: buttonWidth, buttonSpacing: buttonSpacing, groupSpacing: groupSpacing,

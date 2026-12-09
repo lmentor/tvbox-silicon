@@ -22,9 +22,9 @@ import TVCore
 
     init(defaults: UserDefaults = .standard, bundle: Bundle = .main) {
         self.defaults = defaults
-        let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
-        let number = Int(bundle.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
-        let address = MessageFeed.address
+        var version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+        var number = Int(bundle.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
+        var address = MessageFeed.address
         build = MessageFeed.Build(appStore: Distribution.isAppStore, version: version, number: number)
         self.address = address
         feed = defaults.data(forKey: Keys.feed).flatMap { try? JSONDecoder().decode(MessageFeed.self, from: $0) } ?? MessageFeed(messages: [])

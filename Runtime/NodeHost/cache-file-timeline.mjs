@@ -16,12 +16,24 @@ async function cachedBytes(cache, resource, start, end) {
   return Buffer.concat(chunks);
 }
 
+function segmentRanges(index) {
+  return index.segments.map(segment => [segment.start, segment.end + 1,
+    segment.time / index.timescale, (segment.time + segment.duration) / index.timescale, segment.randomAccess]);
+}
+
+export function generatedDASHTrack(resource, index) {
+  // FFmpeg reads only Initialization and mediaRange from a generated SegmentList.
+  // The SIDX bytes between those ranges were already validated at preparation.
+  return { resource, index: index && { total: index.total, initializationEnd: index.initializationEnd,
+    segments: segmentRanges(index) } };
+}
+
 async function fileIndex(cache, resource) {
   const total = resource.meta?.total;
   if (!Number.isSafeInteger(total) || total <= 0 || !resource.forwardCache) return null;
   const revision = resource.owner.cacheRevision;
   const previous = resource.fileTimeline;
-  if (previous?.revision === revision && previous.total === total) return previous.segments;
+  if (previous?.revision === revision && previous.total === total) return previous;
   // Inspect boxes incrementally. Prefix parsing stops at mdat/moof; a large
   // regular MP4 moov or incomplete prefix is left to the native sample index.
   let count = Math.min(16, total), index;
@@ -51,10 +63,8 @@ async function fileIndex(cache, resource) {
     }
     if (offset !== suffix.length) return null;
   }
-  const segments = index.segments.map(segment => [segment.start, segment.end + 1,
-    segment.time / index.timescale, (segment.time + segment.duration) / index.timescale, segment.randomAccess]);
-  resource.fileTimeline = { revision, total, segments };
-  return segments;
+  resource.fileTimeline = { revision, total, initializationEnd: index.initializationEnd, segments: segmentRanges(index) };
+  return resource.fileTimeline;
 }
 
 export async function enrichCacheCoverage(cache, id, coverage) {
@@ -68,13 +78,17 @@ export async function enrichCacheCoverage(cache, id, coverage) {
     if (!resource) continue;
     // A cache-only read can fail through eviction or disk failure while the
     // player continues. Omitting its index must not break the stats endpoint.
-    const segments = await fileIndex(cache, resource).catch(() => null);
+    const prepared = owner.generatedDASH?.tracks.find(track => track.resource === resource)?.index;
+    const index = prepared && prepared.total === entry.total ? prepared : await fileIndex(cache, resource).catch(() => null);
     if (owner.closed || !owner.enabled || owner.cacheRevision !== revision || cache.owners.get(id) !== owner) return [];
     // Send only fully available fragments and join contiguous ones. A long
     // movie must not resend tens of thousands of index entries every second.
     const available = [];
     let byteIndex = 0, previousEnd = -1;
-    for (const segment of segments || []) {
+    if (!index?.segments || entry.ranges[0]?.[0] !== 0 || entry.ranges[0][1] <= index.initializationEnd) {
+      result.push(entry); continue;
+    }
+    for (const segment of index.segments) {
       while (byteIndex < entry.ranges.length && entry.ranges[byteIndex][1] <= segment[0]) byteIndex++;
       const bytes = entry.ranges[byteIndex];
       if (!bytes) break;
@@ -89,4 +103,24 @@ export async function enrichCacheCoverage(cache, id, coverage) {
     result.push(available.length ? { ...entry, segments: available } : entry);
   }
   return result;
+}
+
+
+// A synthesized MPD has exactly one video and one audio Representation. Map its
+// declared Period presentation times, retaining only complete runs on both tracks.
+export function generatedDASHTimeRanges({ tracks, duration = Infinity }, coverage) {
+  const [video, audio] = tracks.map(({ resource }) => coverage.find(entry => entry.id === resource.token)?.segments || []);
+  const ranges = [];
+  let v = 0, a = 0;
+  while (v < video.length && a < audio.length) {
+    const start = Math.max(video[v][2], audio[a][2]), end = Math.min(video[v][3], audio[a][3], duration);
+    if (end > start) {
+      const last = ranges.at(-1);
+      if (last && last[1] === start) last[1] = end;
+      else ranges.push([start, end]);
+    }
+    if (video[v][3] < audio[a][3]) v++;
+    else a++;
+  }
+  return ranges;
 }

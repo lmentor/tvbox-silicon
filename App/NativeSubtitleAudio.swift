@@ -5,14 +5,9 @@ import TVMedia
 /// Samples the active KS address with its own FFmpeg reader. AVAsset cannot read every format KS can play.
 enum NativeSubtitleAudio {
     struct Sample: Sendable { let wav: Data; let position: Double; let duration: Double }
-    private final class Request: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cancelled = false
-        var isCancelled: Bool { lock.withLock { cancelled } }
-        func cancel() { lock.withLock { cancelled = true } }
-    }
-    static func sample(url: URL, headers: [String: String], stream: Int32, position: Double, duration: Double) async throws -> Sample {
-        let request = Request()
+    static func sample(url: URL, headers: [String: String], stream: Int32, position: Double, duration: Double,
+                       disc: DiscPlaybackResource? = nil, isHLS: Bool = false) async throws -> Sample {
+        let request = DiscCancellation()
         let address = url.isFileURL ? url.path : url.absoluteString
         let lines = headers.sorted { $0.key < $1.key }.compactMap { key, value -> String? in
             guard !key.isEmpty, !key.contains(":"), !key.contains(where: { $0.isWhitespace || $0.isNewline }),
@@ -23,11 +18,13 @@ enum NativeSubtitleAudio {
             var sample = TVMAudioSample()
             defer { tvm_audio_free(&sample) }
             let status = address.withCString { address in lines.withCString { headers in
-                tvm_audio_sample(address, headers, stream, position, duration,
-                    Unmanaged.passUnretained(request).toOpaque(), { context in
-                        guard let context else { return 1 }
-                        return Unmanaged<Request>.fromOpaque(context).takeUnretainedValue().isCancelled ? 1 : 0
-                    }, &sample)
+                DiscMediaInput.withSource(disc, cancellation: request, timeout: 20) { source in
+                    tvm_audio_sample_source(address, headers, stream, position, duration,
+                        Unmanaged.passUnretained(request).toOpaque(), { context in
+                            guard let context else { return 1 }
+                            return Unmanaged<DiscCancellation>.fromOpaque(context).takeUnretainedValue().isCancelled ? 1 : 0
+                        }, &sample, source, isHLS ? 1 : 0)
+                }
             } }
             if request.isCancelled { throw CancellationError() }
             guard status == 0, let bytes = sample.bytes, sample.size > 0 else {

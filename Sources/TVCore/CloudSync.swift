@@ -1,6 +1,6 @@
 import Foundation
 
-/// iCloud key-value storage. Without the iCloud entitlement (a sideloaded
+/// iCloud key-value storage, or a stand-in in tests. Without the iCloud entitlement (a sideloaded
 /// build) the system store keeps values on this device only, so nothing breaks; it just doesn't sync.
 @MainActor public protocol CloudValueStore: AnyObject {
     func data(forKey key: String) -> Data?

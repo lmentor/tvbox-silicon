@@ -113,6 +113,20 @@ private struct LegacySymbolBounce<Value: Equatable>: ViewModifier {
 }
 
 extension Animation {
+    /// Shared motion vocabulary, including iOS 16.2. These response/damping
+    /// values match Emil's critically damped UI spring without newer APIs.
+    static let appCardSpring = Animation.spring(response: 0.4, dampingFraction: 1)
+    static func appCardSpring(initialVelocity: Double) -> Animation {
+        let frequency = 2 * Double.pi / 0.4
+        return .interpolatingSpring(mass: 1, stiffness: frequency * frequency,
+                                    damping: 2 * frequency, initialVelocity: initialVelocity)
+    }
+    static func appPress(pressed: Bool) -> Animation {
+        .spring(response: pressed ? 0.16 : 0.10, dampingFraction: 1)
+    }
+    static func appFade(duration: TimeInterval = 0.2) -> Animation {
+        .timingCurve(0.23, 1, 0.32, 1, duration: duration)
+    }
     static var appSmooth: Animation { appSmooth() }
     static func appSmooth(duration: TimeInterval = 0.5, extraBounce: Double = 0) -> Animation {
         if #available(iOS 17, macOS 14, tvOS 17, *) { return .smooth(duration: duration, extraBounce: extraBounce) }
@@ -193,6 +207,10 @@ private struct LegacyUnavailableLabelStyle: LabelStyle {
 }
 
 #if os(iOS)
+@MainActor func dismissAppKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+}
+
 /// Observes the real scroll viewport on iOS 16/17. A plain onAppear callback
 /// cannot replace visibility: lazy cells may remain alive while far offscreen.
 struct LegacyScrollVisibility: UIViewRepresentable {

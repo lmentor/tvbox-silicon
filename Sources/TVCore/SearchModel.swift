@@ -34,7 +34,7 @@ import Perception
     /// The next page to ask each source for; `Int.max` once a source has no more.
     private var nextPage: [String: Int] = [:]
     private var lastPagedSource: String?
-    private(set) var moreTask: Task<Void, Never>?
+    @PerceptionIgnored private(set) var moreTask: Task<Void, Never>?
     private var pageGeneration = UUID()
     private var resultsVisible = true
     /// Changes only with a new search, unlike `generation`, which pausing also changes.
@@ -42,7 +42,7 @@ import Perception
     /// When the current run began and how many sources were already done, for a time estimate.
     public private(set) var runStart: (date: Date, completed: Int)?
     private var generation = UUID()
-    private(set) var task: Task<Void, Never>?
+    @PerceptionIgnored private(set) var task: Task<Void, Never>?
     @PerceptionIgnored private var deadlineTask: Task<Void, Never>?
     @PerceptionIgnored private var deadline: ContinuousClock.Instant?
     @PerceptionIgnored private var runPreferences = LocalSearchPreferences()
@@ -103,6 +103,9 @@ import Perception
     /// older source list after subscription/Python changes. Nil keeps standalone model callers.
     public var currentCatalog: (@MainActor () -> Subscription?)?
     public init(http: HTTPClient = HTTPClient()) { self.http = http }
+    deinit {
+        task?.cancel(); moreTask?.cancel(); deadlineTask?.cancel(); publicationTask?.cancel()
+    }
 
     private func catalog(_ proposed: Subscription) -> Subscription? {
         let current: Subscription?
@@ -121,10 +124,25 @@ import Perception
         // metadata explicitly: Site's presentation equality intentionally omits provenance.
         // No plugin raw configuration is serialized on search/page/resume.
         CatalogIdentity(origin: config.origin, imported: config.importedAt, spider: config.spiderURL,
-                        sites: config.sites, manga: includeManga ? LocalSearchManga.sites : [])
+                        sites: config.sites + TelegramSource.searchSites, manga: includeManga ? LocalSearchManga.sites : [])
     }
 
     private func invalidateResults() { resultIndexInvalid = true; cardsInvalid = true }
+
+    /// Derived arrays retain video metadata independently of `results`. Invalidation
+    /// alone leaves those previous payloads alive until a view happens to read them.
+    private func releaseResultIndexes() {
+        orderedMatches = []; errorResults = []; sourceVideos = [:]; sourceCounts = [:]
+        sourceComics = [:]; visibleCards = []
+        invalidateResults()
+    }
+
+    /// Drop expendable session caches while preserving the current results/scroll position.
+    /// The result page and memory-pressure notification both use this lifecycle boundary.
+    public func releaseCachedResources() {
+        cache.removeAll()
+        releaseResultIndexes()
+    }
 
     /// Observe the original collections while retaining derived arrays between UI reads.
     /// A 400-source run used to sort and scan every source again for each counter and card.
@@ -242,61 +260,66 @@ import Perception
         } else { scheduled = Array(targets.prefix(6)) }
         loadingMore = true
         let run = runID, pageToken = pageGeneration, keyword = keyword, http = http, keywordMode = runPreferences.keywordMode
-        moreTask = Task {
+        // Retain only the request identity while a runtime unwinds, not each
+        // scheduled source's first-page video payload or the entire search model.
+        let requests = scheduled.map { (site: $0.site, keyword: $0.requestKeyword ?? keyword) }
+        moreTask = Task { [weak self] in
             // Pagination is one queue, not a second burst of six plugin requests.
-            for result in scheduled {
-                guard !Task.isCancelled, self.pageGeneration == pageToken else { break }
-                let page = self.nextPage[result.id] ?? 2
+            for request in requests {
+                guard !Task.isCancelled, self?.pageGeneration == pageToken else { break }
+                let site = request.site, sourceKeyword = request.keyword
+                let page = self?.nextPage[site.id] ?? 2
                 let response: SearchSourceResult
-                if LocalSearchManga.key(for: result.site) != nil {
-                    let cursor = self.mangaNext[result.id]
+                if LocalSearchManga.key(for: site) != nil {
+                    let cursor = self?.mangaNext[site.id]
                     do {
-                        response = try await GlobalSearch.withAdmission(site: result.site) {
-                            await LocalSearchManga.page(site: result.site, keyword: keyword, cursor: cursor)
+                        response = try await GlobalSearch.withAdmission(site: site) {
+                            await LocalSearchManga.page(site: site, keyword: sourceKeyword, cursor: cursor)
                         }
-                    } catch { response = SearchSourceResult(site: result.site, page: nil, error: error.localizedDescription) }
+                    } catch { response = SearchSourceResult(site: site, page: nil, error: error.localizedDescription) }
                 } else {
-                    response = await GlobalSearch.page(site: result.site, origin: config.origin, jarURL: config.spiderURL,
-                                                      query: keyword, page: page, http: http)
+                    response = await GlobalSearch.page(site: site, origin: config.origin, jarURL: config.spiderURL,
+                                                      query: sourceKeyword, page: page, http: http)
                 }
-                guard !Task.isCancelled, self.runID == run, self.pageGeneration == pageToken else { break }
-                if source == nil { self.lastPagedSource = result.id }
+                guard !Task.isCancelled, self?.runID == run, self?.pageGeneration == pageToken else { break }
+                if source == nil { self?.lastPagedSource = site.id }
                 guard let answer = response.page else {
-                    self.pageErrors[result.id] = response.error ?? "站点下一页没有返回结果，可重试。"
+                    self?.pageErrors[site.id] = response.error ?? "站点下一页没有返回结果，可重试。"
                     continue
                 }
-                let processed = await Task.detached(priority: .userInitiated) {
+                let processing = Task.detached(priority: .userInitiated) {
                     let filtered = SearchResultPolicy.filtered(response, keyword: keyword, mode: keywordMode)
                     return (filtered, SearchResultCache.cost([filtered]))
-                }.value
+                }
+                let processed = await withTaskCancellationHandler { await processing.value } onCancel: { processing.cancel() }
                 let filtered = processed.0
-                guard !Task.isCancelled, self.runID == run, self.pageGeneration == pageToken else { break }
-                let known = Set(self.videos(for: result.id).map(\.id))
+                guard !Task.isCancelled, let self, self.runID == run, self.pageGeneration == pageToken else { break }
+                let known = Set(self.videos(for: site.id).map(\.id))
                 var seen = known
                 let fresh = (filtered.page?.videos ?? []).filter { seen.insert($0.id).inserted }
                 guard self.reserve(processed.1) else {
-                    self.pageErrors[result.id] = "搜索结果已达到内存上限，可缩小关键词或选择单个站点后重试。"
-                    self.nextPage[result.id] = Int.max; self.mangaNext[result.id] = nil
+                    self.pageErrors[site.id] = "搜索结果已达到内存上限，可缩小关键词或选择单个站点后重试。"
+                    self.nextPage[site.id] = Int.max; self.mangaNext[site.id] = nil
                     continue
                 }
                 let fingerprint = Self.fingerprint(answer.videos)
-                let repeated = self.pageFingerprints[result.id] == fingerprint
-                self.pageFingerprints[result.id] = fingerprint
-                self.pageErrors[result.id] = nil
-                self.nextPage[result.id] = answer.videos.isEmpty || repeated ? Int.max : page + 1
+                let repeated = self.pageFingerprints[site.id] == fingerprint
+                self.pageFingerprints[site.id] = fingerprint
+                self.pageErrors[site.id] = nil
+                self.nextPage[site.id] = answer.videos.isEmpty || repeated ? Int.max : page + 1
                 if let manga = filtered.mangaPage {
-                    let current = self.mangaNext[result.id]
-                    self.mangaNext[result.id] = repeated || manga.next == current ? nil : manga.next
+                    let current = self.mangaNext[site.id]
+                    self.mangaNext[site.id] = repeated || manga.next == current ? nil : manga.next
                     let freshIDs = Set(fresh.map(\.id))
-                    self.laterComics[result.id, default: []].append(contentsOf: manga.comics.filter { freshIDs.contains($0.id) })
+                    self.laterComics[site.id, default: []].append(contentsOf: manga.comics.filter { freshIDs.contains($0.id) })
                 }
                 if !fresh.isEmpty {
-                    let batch = SearchBatch(source: result.id, page: page, videos: fresh)
+                    let batch = SearchBatch(source: site.id, page: page, videos: fresh)
                     self.arrivalPages.append(batch)
                     self.batches.append(batch)
                 }
             }
-            if self.runID == run, self.pageGeneration == pageToken {
+            if let self, self.runID == run, self.pageGeneration == pageToken {
                 self.loadingMore = false; self.moreTask = nil
             }
         }
@@ -309,6 +332,7 @@ import Perception
 
     private func clearPages() {
         cancelPages()
+        releaseResultIndexes()
         batches = []; nextPage = [:]; lastPagedSource = nil; pageErrors = [:]; loadingMore = false; runID = UUID()
         mangaNext = [:]; laterComics = [:]; pageFingerprints = [:]; arrivalPages = []
         retainedCost = .init(); firstPageCost = .init()
@@ -318,7 +342,7 @@ import Perception
     public func stop() {
         flushResults(token: generation)
         publicationTask?.cancel(); publicationTask = nil
-        pendingResults.removeAll(keepingCapacity: true)
+        pendingResults.removeAll()
         deadlineTask?.cancel(); deadlineTask = nil
         generation = UUID()
         task?.cancel(); task = nil
@@ -335,6 +359,7 @@ import Perception
         let unfinished = busy || suspended
         let wasStopped = stopped
         stop()
+        releaseCachedResources()
         stopped = wasStopped || unfinished
         suspended = unfinished
     }
@@ -374,7 +399,7 @@ import Perception
                        excluding hidden: @escaping @MainActor (Site) -> Bool = { _ in false },
                        deadlineSeconds: Double? = nil, includeManga: Bool = true) {
         let began = ContinuousClock.now
-        let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = SearchKeyword.simplified(query)
         guard !value.isEmpty else { return }
         guard let config = catalog(config) else { reset(); return }
         let identity = Self.identity(config, includeManga: includeManga)
@@ -391,7 +416,7 @@ import Perception
         deadline = deadlineSeconds.flatMap { $0.isFinite ? began.advanced(by: .seconds(max(0, $0))) : nil }
         keyword = value; draft = value; results = []; completed = 0
         clearPages()
-        let catalogSites = config.sites + (includeManga ? LocalSearchManga.sites : [])
+        let catalogSites = config.sites + (includeManga ? LocalSearchManga.sites : []) + TelegramSource.searchSites
         runSites = preferences.sites(from: catalogSites)
         groups = preferences.mode == .groups ? preferences.resolvedGroups(sites: catalogSites)
             : [.init(id: preferences.mode.rawValue, name: preferences.mode.title, siteIDs: runSites.map(\.id))]
@@ -458,19 +483,19 @@ import Perception
             }
         }
         runStart = (Date(), completed)
-        task = Task {
-            guard self.generation == token else { return }
+        task = Task { [weak self] in
+            guard self?.generation == token else { return }
             await GlobalSearch.search(sites: sites, origin: config.origin, jarURL: config.spiderURL, query: keyword,
-                                      http: self.http, retryFailures: retryFailures, customSearch: { site in
+                                      http: http, retryFailures: retryFailures, customSearch: { site in
                 guard LocalSearchManga.key(for: site) != nil else { return nil }
                 return await LocalSearchManga.firstPage(site: site, keyword: keyword)
-            }) { result in
+            }) { [weak self] result in
                 // Filtering runs on the response task before any state, cache or UI sees it.
                 let filtered = await SearchResultPolicy.firstMatch(result, keyword: keyword, mode: keywordMode, config: config, http: http)
                 let cost = SearchResultCache.cost([filtered])
-                await self.receive(filtered, cost: cost, token: token)
+                await self?.receive(filtered, cost: cost, token: token)
             }
-            guard self.generation == token else { return }
+            guard let self, self.generation == token else { return }
             self.flushResults(token: token)
             self.busy = false; self.task = nil
             self.deadlineTask?.cancel(); self.deadlineTask = nil

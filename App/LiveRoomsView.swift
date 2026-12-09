@@ -41,6 +41,9 @@ struct LivePlatformView: View {
             .task {
                 if query.isEmpty, !initialQuery.isEmpty { query = initialQuery }
                 if areas.isEmpty { reload() }
+                // Leaving for playback can cancel the first room page after
+                // areas arrive. An empty grid has no last-card paging callback.
+                else if rooms.isEmpty && page == 0 { more() }
             }
             .onDisappear { loader?.cancel(); loader = nil }
         }
@@ -82,7 +85,7 @@ struct LivePlatformView: View {
                 let found = try await LiveCatalog.areas(platform)
                 guard !Task.isCancelled else { return }
                 areas = found
-                let chosen = found.first
+                var chosen = found.first
                 area = chosen
                 loader = nil
                 more()
@@ -150,7 +153,11 @@ private struct LiveRoomSearch: View {
                 // Wait for the typing to pause.
                 try? await Task.sleep(for: .milliseconds(450))
                 guard !Task.isCancelled else { return }
-                do { rooms = try await LiveCatalog.search(platform, keyword: query) }
+                do {
+                    let found = try await LiveCatalog.search(platform, keyword: query)
+                    guard !Task.isCancelled else { return }
+                    rooms = found
+                }
                 catch is CancellationError { return }
                 catch {
                     guard !Task.isCancelled else { return }
@@ -187,13 +194,13 @@ struct LiveSearchResults: View {
     let sources: [LiveSource]
     @State private var found: [LivePlatform: [LiveRoom]] = [:]
     @State private var failures: [LivePlatform: String] = [:]
-    @State private var playlists: [String: [Channel]] = [:]
+    @State private var playlists: [LiveSource: [Channel]] = [:]
     @State private var loadingPlaylists = true
     private var platforms: [LivePlatform] { sources.compactMap(\.platform).filter(\.searchable) }
     private var playlistSources: [LiveSource] { sources.filter { !$0.isBuiltIn } }
     private var channels: [Channel] {
         var seen = Set<String>()
-        return playlistSources.flatMap { playlists[$0.id] ?? [] }
+        return playlistSources.flatMap { playlists[$0] ?? [] }
             .filter { $0.name.localizedCaseInsensitiveContains(query) && seen.insert($0.id).inserted }
     }
     private var finished: Bool { !loadingPlaylists && platforms.allSatisfy { found[$0] != nil || failures[$0] != nil } }
@@ -202,7 +209,7 @@ struct LiveSearchResults: View {
         WithPerceptionTracking {
             results
                 .task(id: query) { await searchPlatforms() }
-                .task { await loadPlaylists() }
+                .task(id: playlistSources) { await loadPlaylists() }
         }
     }
 
@@ -254,14 +261,30 @@ struct LiveSearchResults: View {
     }
 
     private func loadPlaylists() async {
-        // Playlists load once; searching them is a filter.
-        guard playlists.isEmpty else { return }
-        await withTaskGroup(of: (String, [Channel]).self) { group in
-            for source in playlistSources {
-                group.addTask { (source.id, (try? await HTTPClient().channels(source)) ?? []) }
+        // Keep completed playlists across navigation, then resume any sources
+        // cancelled on disappearance. A large subscription must not start a
+        // connection for every source at once.
+        guard !Task.isCancelled else { return }
+        let currentSources = Set(playlistSources)
+        playlists = playlists.filter { currentSources.contains($0.key) }
+        let missing = playlistSources.filter { playlists[$0] == nil }
+        loadingPlaylists = !missing.isEmpty
+        guard !missing.isEmpty else { return }
+        await withTaskGroup(of: (LiveSource, [Channel]).self) { group in
+            var pending = missing.makeIterator()
+            for _ in 0..<min(4, missing.count) {
+                guard let source = pending.next() else { break }
+                group.addTask { (source, (try? await HTTPClient().channels(source)) ?? []) }
             }
-            for await (id, list) in group { playlists[id] = list }
+            for await (id, list) in group {
+                guard !Task.isCancelled else { group.cancelAll(); return }
+                playlists[id] = list
+                if let source = pending.next() {
+                    group.addTask { (source, (try? await HTTPClient().channels(source)) ?? []) }
+                }
+            }
         }
+        guard !Task.isCancelled else { return }
         loadingPlaylists = false
     }
 

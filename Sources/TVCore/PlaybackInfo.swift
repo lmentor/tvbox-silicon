@@ -35,6 +35,13 @@ public struct PlaybackInfo: Equatable, Sendable {
 
     public var isEmpty: Bool { video == nil && audio == nil && network() == nil }
 
+    public var dolbyVisionPlaybackFallback: String? {
+        guard let droppedDolbyVisionProfile, dolbyVisionProfile == nil,
+              videoCodec.map(Self.fourCC).map(Self.dolbyVision.contains) != true,
+              let range = transferFunction.flatMap(Self.dynamicRange) else { return nil }
+        return "DV P\(droppedDolbyVisionProfile)→\(range)"
+    }
+
     /// "HEVC · 3840×2160 · 23.98 fps · HDR10"
     public var video: String? {
         var parts: [String] = []
@@ -49,7 +56,9 @@ public struct PlaybackInfo: Equatable, Sendable {
         if width > 0, height > 0 { parts.append("\(width)×\(height)") }
         if let frameRate, frameRate.isFinite, frameRate > 0 { parts.append(Self.number(frameRate, digits: 2) + " fps") }
         // Dolby Vision names itself; its base layer's transfer function would only repeat it.
-        if codec?.hasPrefix("Dolby Vision") != true, let range = transferFunction.flatMap(Self.dynamicRange) { parts.append(range) }
+        if codec?.hasPrefix("Dolby Vision") != true, let range = transferFunction.flatMap(Self.dynamicRange) {
+            parts.append(dolbyVisionPlaybackFallback ?? range)
+        }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
@@ -82,7 +91,7 @@ public struct PlaybackInfo: Equatable, Sendable {
         if let dolbyVisionProfile { tags.append("DV P\(dolbyVisionProfile)") }
         else if let code, Self.dolbyVision.contains(code) { tags.append("DV") }
         else if let range = transferFunction.flatMap(Self.dynamicRange) {
-            tags.append(droppedDolbyVisionProfile.map { "DV P\($0)→" + range } ?? range)
+            tags.append(dolbyVisionPlaybackFallback ?? range)
         }
         if let code, let short = Self.shortVideoName(code) { tags.append(short) }
         if let size = Self.sizeName(width: width, height: height) { tags.append(size) }

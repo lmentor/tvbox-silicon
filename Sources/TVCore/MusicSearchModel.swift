@@ -6,6 +6,8 @@ import Perception
 /// ranked. A newer query cancels the older one, and a late answer never replaces newer results.
 @MainActor @Perceptible public final class MusicSearchModel {
     public private(set) var query = ""
+    public private(set) var history: [String]
+    private let historyDefaults: UserDefaults
     public private(set) var kind: MusicSearchKind = .songs
     /// Narrows what shows, and stays on for the next query until changed (#649).
     public private(set) var filter = MusicSearchFilter()
@@ -58,10 +60,11 @@ import Perception
     static let debounce: Duration = .milliseconds(350)
     static let cacheLifetime: TimeInterval = 10 * 60
 
-    public init(catalogs: [any MusicCatalogSource]? = nil, health: MusicHealth = .shared, kind: MusicSearchKind = .songs) {
+    public init(catalogs: [any MusicCatalogSource]? = nil, health: MusicHealth = .shared, kind: MusicSearchKind = .songs, defaults: UserDefaults = .standard) {
         self.catalogs = catalogs ?? Self.defaultCatalogs(health: health)
         self.health = health
         self.kind = kind
+        historyDefaults = defaults; history = MusicSearchHistory.load(defaults)
     }
 
     /// Catalogs searched mainly so their channels can play what the others list.
@@ -109,6 +112,7 @@ import Perception
         // An artist's songs are a list to choose from, not one song the query means.
         let findsSongs = (kind == .songs || kind == .top) && filter.isEmpty
         if let cached = cache[key], Date().timeIntervalSince(cached.created) < Self.cacheLifetime {
+            history = MusicSearchHistory.record(trimmed, defaults: historyDefaults)
             songLists = cached.songs; collectionLists = cached.collections
             nextSongPage = cached.nextSongs; nextCollectionPage = cached.nextCollections
             allResults = cached.results.songs; allCollections = cached.results.collections
@@ -125,6 +129,8 @@ import Perception
                 try? await Task.sleep(for: Self.debounce)
                 guard !Task.isCancelled, self.generation == run else { return }
             }
+            guard !Task.isCancelled, self.generation == run else { return }
+            self.history = MusicSearchHistory.record(trimmed, defaults: self.historyDefaults)
             if let collectionKind = kind.collectionKind {
                 await self.searchCollections(trimmed, kind: collectionKind, run: run)
             } else if kind == .top {
@@ -146,6 +152,18 @@ import Perception
     }
 
     public func clear() { search("") }
+    public func clearHistory() { MusicSearchHistory.clear(historyDefaults); history = [] }
+    public func reloadHistory() { history = MusicSearchHistory.load(historyDefaults) }
+    public func prepareForBackupRestore() async {
+        let running = [task, pageTask, publicationTask].compactMap { $0 }
+        clear(); cache.removeAll()
+        for task in running { await task.value }
+    }
+
+    public func refreshSources() {
+        cache.removeAll()
+        if !query.isEmpty { search(query, immediately: true) }
+    }
 
     /// The bottom sentinel requests one page from each catalog that still has results. A new
     /// query cancels it and invalidates late answers, including when a provider ignores cancellation.

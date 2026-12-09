@@ -5,8 +5,8 @@ read-only MacCat reference. No model is bundled with the application. Users
 download individual model packages in AI subtitle settings.
 
 `SOURCE-INVENTORY.json` records exact URLs, sizes and SHA-256 digests of all
-prepared inputs. The upload package records these inputs without bundling their archives.
-`Scripts/fetch-vendor-dependencies.py` restores them into ignored `sources/`.
+prepared inputs. They were downloaded as release/source archives, without
+fetching, merging or restoring an application upstream Git remote.
 
 - sherpa-onnx v1.13.4, official `ios-no-tts.tar.bz2` release: Apache-2.0.
   https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.4
@@ -42,8 +42,9 @@ from returning to playback.
 The upstream sherpa objects have minimum iOS 13.0 and ONNX Runtime iOS 15.1;
 rebuilt model/bridge objects and the app have minimum iOS 16.2. The output
 `build/NativeASR/TVASR.xcframework` contains only iPhoneOS arm64. The Vendor link
-is relative and disposable output remains under `build/`. The IPA build links Accelerate/CoreML/Foundation
-and checks the resulting native symbols and deployment metadata. Preparation requires neither
+is relative and disposable output remains under `build/`. A standalone iOS
+link check uses Accelerate/CoreML/Foundation and catches native symbol errors
+without launching an application or simulator. Preparation requires neither
 CMake nor a host application build.
 
 App resources include `local-asr-models.json` (byte-identical to MacCat's catalog)

@@ -3,6 +3,12 @@ import Foundation
 /// A subtitle file a source offers beside its video: a CatVod play result's `subs`, which cloud-drive
 /// plugins fill with the .srt and .ass files in the film's folder.
 public struct ExternalSubtitle: Hashable, Sendable {
+    struct ProxyOwner: Hashable, Sendable {
+        let site: Site
+        let origin: URL
+    }
+
+    private var proxyOwner: ProxyOwner?
     public let name: String
     public let url: URL
     /// The source's language code; often empty.
@@ -14,14 +20,33 @@ public struct ExternalSubtitle: Hashable, Sendable {
     }
 
     /// `[{"name", "url", "lang", "format"}]`; entries without an HTTP address are left out.
-    static func parse(_ value: JSONValue?) -> [ExternalSubtitle] {
+    static func parse(_ value: JSONValue?, owner: ProxyOwner? = nil) -> [ExternalSubtitle] {
         (value?.array ?? []).compactMap { item in
             guard let fields = item.object, let address = fields["url"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
                   let url = URL(string: address), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
             let name = fields["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return ExternalSubtitle(name: name.isEmpty ? url.lastPathComponent : name, url: url,
-                                    language: fields["lang"]?.string ?? "", format: fields["format"]?.string ?? "")
+            var subtitle = ExternalSubtitle(name: name.isEmpty ? url.lastPathComponent : name, url: url,
+                                            language: fields["lang"]?.string ?? "", format: fields["format"]?.string ?? "")
+            #if os(iOS) || os(tvOS)
+            if let owner, let route = owner.site.raw["catPawOpen"]?.string, CatPawOpen.isMediaProxy(url),
+               url.path.hasPrefix(route + "/proxy/") { subtitle.proxyOwner = owner }
+            #endif
+            return subtitle
         }
+    }
+
+    /// Episode prefetch can precede playback by several minutes. A new worker for the
+    /// same subscription has the saved profile and spider route, but a different port.
+    func download(headers: [String: String], session: URLSession) async throws -> Data {
+        var address = url
+        if let owner = proxyOwner {
+            let client = CatalogClient(site: owner.site, origin: owner.origin)
+            let result = try await client.catPawRequest(["catSubtitleProxy": url.absoluteString])
+            guard let text = result["url"]?.string, let current = URL(string: text),
+                  CatPawOpen.isMediaProxy(current) else { throw TVError.invalidURL }
+            address = current
+        }
+        return try await SubtitleFile.download(address, headers: headers, session: session)
     }
 }
 
@@ -65,7 +90,7 @@ enum SubtitleFile {
 
     private static func fetch(_ subtitle: ExternalSubtitle, headers: [String: String], session: URLSession) async -> Track? {
         do {
-            let data = try await download(subtitle.url, headers: headers, session: session)
+            let data = try await subtitle.download(headers: headers, session: session)
             let cues = Self.cues(data, format: subtitle.format)
             Diagnostics.shared.record(.info, "subtitles", "file format=\(subtitle.format.isEmpty ? "-" : subtitle.format) bytes=\(data.count) cues=\(cues.count)")
             return cues.isEmpty ? nil : Track(name: subtitle.name, language: subtitle.language, cues: cues, source: subtitle.url)

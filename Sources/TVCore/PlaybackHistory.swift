@@ -240,7 +240,7 @@ extension PlaybackHistoryEntry {
     @PerceptionIgnored private var danmakuDecisions: [(context: PlaybackHistoryContext, selection: PlaybackDanmakuSelection?)] = []
     private let cache: MediaCache
     /// Store updates this when the selected subscription changes during playback. Nil leaves explicit
-    /// contexts alone (imports); an empty string records in the standalone library.
+    /// contexts alone (tests/imports); an empty string records in the standalone library.
     public var recordingScope: String?
     /// Called after the history changes here (not after `adopt`), for iCloud sync.
     @PerceptionIgnored public var onChange: (@MainActor () -> Void)?
@@ -279,6 +279,8 @@ extension PlaybackHistoryEntry {
         refreshPendingEntries()
         context = Self.matchingHTMLSeries(context, in: entries)
         context.danmakuSelection = danmakuSelection(for: context)
+        let identity = context.historyIdentity
+        let previousIndex = entries.firstIndex { $0.id == identity }
         if let known = confirmedArtwork.last(where: { $0.context.id == context.id && $0.context.libraryScope == context.libraryScope }),
            context.artworkDecisionDate == nil || known.confirmedAt > (context.artworkDecisionDate ?? .distantPast) {
             context = context.replacingPoster(known.poster, headers: known.headers, confirmed: known.confirmed, confirmedAt: known.confirmedAt)
@@ -287,19 +289,31 @@ extension PlaybackHistoryEntry {
            context.artworkDecisionDate == nil || (old.artworkDecisionDate ?? .distantPast) > (context.artworkDecisionDate ?? .distantPast) {
             context = context.replacingPoster(old.poster, headers: old.posterHeaders ?? [:], confirmed: old.posterIsConfirmed == true,
                                              confirmedAt: old.artworkDecisionDate)
-        } else if context.poster == nil, context.artworkDecisionDate == nil,
-                  let old = entries.first(where: { $0.id == context.historyIdentity }),
-                  let image = PosterPresentation.imageURL(old.context.poster) {
-            context = context.replacingPoster(image, headers: old.context.posterHeaders ?? [:])
+        } else if context.poster == nil, context.artworkDecisionDate == nil, let previousIndex,
+                  let image = PosterPresentation.imageURL(entries[previousIndex].context.poster) {
+            context = context.replacingPoster(image, headers: entries[previousIndex].context.posterHeaders ?? [:])
         }
         let entry = PlaybackHistoryEntry(context: context, position: context.readingProgress == nil ? (duration > 0 ? min(position, duration) : position) : 0,
                                          duration: context.readingProgress == nil ? duration : 0, updatedAt: now)
         guard Self.valid(entry) else { return }
-        if let old = entries.first(where: { $0.id == entry.id }), old.context == context,
-           abs(old.position - entry.position) < 0.25, old.duration == duration { return }
-        entries.removeAll { $0.id == entry.id }
-        entries.insert(entry, at: 0)
-        entries = Self.bounded(entries)
+        if let previousIndex {
+            let old = entries[previousIndex]
+            if old.context == context, abs(old.position - entry.position) < 0.25, old.duration == duration { return }
+            // An existing identity already owns one slot in its subscription.
+            // Progress usually updates the first row on every five-second tick.
+            if previousIndex == 0 {
+                entries[0] = entry
+            } else {
+                var reordered = entries
+                reordered.remove(at: previousIndex)
+                reordered.insert(entry, at: 0)
+                entries = reordered
+            }
+        } else {
+            var added = entries
+            added.insert(entry, at: 0)
+            entries = Self.bounded(added)
+        }
         persist()
         onChange?()
     }
@@ -353,8 +367,11 @@ extension PlaybackHistoryEntry {
         decideArtwork(for: reference, poster: poster, headers: headers, confirmed: false, onlyIfUnchanged: onlyIfUnchanged, decidedAt: decidedAt)
     }
     private func latestArtworkDecision(for reference: PlaybackHistoryContext) -> PlaybackHistoryContext? {
-        entries.lazy.map(\.context).filter {
-            $0.id == reference.id && $0.libraryScope == reference.libraryScope && $0.artworkDecisionDate != nil
+        let scope = reference.libraryScope
+        lazy var referenceID = reference.id
+        return entries.lazy.map(\.context).filter {
+            $0.artworkDecisionDate != nil && $0.sourceKey == reference.sourceKey && $0.videoID == reference.videoID &&
+            $0.libraryScope == scope && $0.id == referenceID
         }.max { ($0.artworkDecisionDate ?? .distantPast) < ($1.artworkDecisionDate ?? .distantPast) }
     }
     private func decideArtwork(for reference: PlaybackHistoryContext, poster: URL?, headers: [String: String],

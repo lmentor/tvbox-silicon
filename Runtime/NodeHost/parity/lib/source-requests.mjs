@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import zlib from 'node:zlib';
 import { syncBuiltinESMExports } from 'node:module';
 import { urlToHttpOptions } from 'node:url';
 import { waitForSignal } from './abort.mjs';
@@ -7,6 +8,7 @@ import { AppError } from './errors.mjs';
 
 export function runSourceRequest(context, request, response, handler, receiver) {
   const controller = new AbortController();
+  Object.defineProperty(request, Symbol.for('yingxia.sourceRequestSignal'), { value: controller.signal, configurable: true });
   let finished = false;
   const cleanup = () => {
     request.removeListener('aborted', cancel);
@@ -63,6 +65,37 @@ function isLocalBridge(input, options, port, protocol = 'http:') {
 export function installRequestCancellation(context, { bridgePort = () => undefined, activity = () => {} } = {}) {
   const originals = [];
   const tracked = new WeakSet();
+  // Bundled Axios uses zlib directly, so an IncomingMessage limit sees only
+  // compressed wire bytes. V8's worker heap limit also excludes these native
+  // output buffers. Enforce the same search ceiling before decoded chunks reach
+  // the consumer, while preserving streaming/backpressure and non-search media.
+  for (const method of ['createGunzip', 'createUnzip', 'createInflate', 'createInflateRaw', 'createBrotliDecompress', 'createZstdDecompress']) {
+    const descriptor = Object.getOwnPropertyDescriptor(zlib, method);
+    // Zstd is available in the bundled Node 24 runtime but absent in older hosts.
+    if (typeof descriptor?.value !== 'function') continue;
+    originals.push(() => Object.defineProperty(zlib, method, descriptor));
+    Object.defineProperty(zlib, method, { ...descriptor, value: function (...args) {
+      const decoder = descriptor.value.apply(this, args), scope = context.getStore();
+      if (!scope?.search) return decoder;
+      let received = 0;
+      const push = decoder.push;
+      decoder.push = function (chunk, ...rest) {
+        if (chunk) {
+          received += chunk.length;
+          if (received > scope.maximumBytes) {
+            decoder.destroy(Object.assign(new Error('The decoded source response exceeds the 8 MB search limit'), { code: 'ERR_RESPONSE_TOO_LARGE' }));
+            return false;
+          }
+        }
+        return push.call(this, chunk, ...rest);
+      };
+      const abort = () => decoder.destroy(scope.signal.reason);
+      scope.signal.addEventListener('abort', abort, { once: true });
+      decoder.once('close', () => scope.signal.removeEventListener('abort', abort));
+      if (scope.signal.aborted) abort();
+      return decoder;
+    } });
+  }
   for (const module of [http, https]) for (const method of ['request', 'get']) {
     const original = module[method];
     originals.push(() => { module[method] = original; });

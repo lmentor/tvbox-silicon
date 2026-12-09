@@ -59,12 +59,18 @@ extension Subscription {
         var lives: [LiveSource] = [], liveURLs = Set<URL>()
         var parses: [JSONValue] = [], parseURLs = Set<String>()
         for part in parts {
-            let provenance = SourceProvenance(origin: part.origin, spider: part.spiderURL)
+            let spider = part.spiderURL, spiderChecksum = part.spiderChecksum
+            let provenance = SourceProvenance(origin: part.origin, spider: spider)
             var own = Set<String>()
             for var site in part.sites {
-                let fingerprint = site.fingerprint(origin: part.origin, spider: part.spiderURL, spiderChecksum: part.spiderChecksum)
-                guard !offered.contains(fingerprint) else { continue }
-                own.insert(fingerprint)
+                // Fingerprints remove repeats across documents only. A lone
+                // subscription has no peer to compare, so resolving/encoding
+                // every source's extension cannot change the merged result.
+                if parts.count > 1 {
+                    let fingerprint = site.fingerprint(origin: part.origin, spider: spider, spiderChecksum: spiderChecksum)
+                    guard !offered.contains(fingerprint) else { continue }
+                    own.insert(fingerprint)
+                }
                 if !keys.insert(site.key).inserted {
                     let renamed = site.key + "@" + part.tag
                     guard keys.insert(renamed).inserted else { continue }

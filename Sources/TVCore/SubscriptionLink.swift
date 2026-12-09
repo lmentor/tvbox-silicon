@@ -24,7 +24,8 @@ public struct SubscriptionImportLink: Sendable, Equatable, Identifiable {
         name = Self.clean(items.first(where: { $0.name == "name" })?.value)
     }
 
-    /// The link a page writes for `address`; reading it back gives the same address and name.
+    /// The link a page writes for `address`, which is also how this type is tested: a link read back gives
+    /// the same address and name.
     public init(address: URL, name: String? = nil) {
         self.address = address
         self.name = Self.clean(name)

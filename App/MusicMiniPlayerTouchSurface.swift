@@ -42,8 +42,10 @@ final class MusicMiniPlayerTouchView: UIView, UIContextMenuInteractionDelegate {
         backgroundColor = .clear
         isOpaque = false
         isAccessibilityElement = false
+        clipsToBounds = true
+        layer.cornerCurve = .continuous
         for action in Action.allCases {
-            let button = UIButton(type: .custom)
+            let button = MusicMiniPlayerTouchButton(frame: .zero)
             button.backgroundColor = .clear
             button.isExclusiveTouch = true
             button.isAccessibilityElement = true
@@ -87,6 +89,7 @@ final class MusicMiniPlayerTouchView: UIView, UIContextMenuInteractionDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        layer.cornerRadius = bounds.height / 2
         for region in MusicMiniPlayerLayout.regions(size: bounds.size, inline: inline, rightToLeft: rightToLeft) {
             buttons[region.action]?.frame = region.frame
         }
@@ -130,6 +133,85 @@ final class MusicMiniPlayerTouchView: UIView, UIContextMenuInteractionDelegate {
                 self?.onStop?()
             }])
         }
+    }
+}
+
+/// The visual labels live in SwiftUI, so an otherwise empty native button has
+/// nothing to highlight. Paint only its own region without publishing tracking
+/// state to the artwork, progress clock or retained browsing page.
+private final class MusicMiniPlayerTouchButton: UIButton {
+    private let feedback = UIView(frame: .zero)
+    private var feedbackAnimator: UIViewPropertyAnimator?
+    private var showsFeedback = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        feedback.backgroundColor = UIColor.label.withAlphaComponent(0.12)
+        feedback.alpha = 0
+        feedback.isUserInteractionEnabled = false
+        feedback.isAccessibilityElement = false
+        feedback.layer.cornerCurve = .continuous
+        feedback.layer.cornerRadius = 12
+        addSubview(feedback)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isHighlighted: Bool {
+        didSet { updateFeedback() }
+    }
+    override var isEnabled: Bool {
+        didSet { if !isEnabled { clearFeedback() } }
+    }
+    override var isHidden: Bool {
+        didSet { if isHidden { clearFeedback() } }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        feedback.frame = bounds
+    }
+
+    override func cancelTracking(with event: UIEvent?) {
+        super.cancelTracking(with: event)
+        clearFeedback()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { clearFeedback() }
+    }
+
+    private func updateFeedback() {
+        let visible = isHighlighted && isEnabled && !isHidden
+        guard visible != showsFeedback else { return }
+        showsFeedback = visible
+        feedbackAnimator?.stopAnimation(true)
+        feedbackAnimator = nil
+        feedback.layer.removeAllAnimations()
+        if visible {
+            // Touch-down is immediate. Opacity is also the Reduce Motion path;
+            // there is no movement or extra system-presentation animation.
+            feedback.alpha = 1
+        } else {
+            // Matches Animation.appFade's strong curve and its 100 ms feedback
+            // budget. A new press can interrupt this local release at any time.
+            let timing = UICubicTimingParameters(controlPoint1: CGPoint(x: 0.23, y: 1),
+                                                 controlPoint2: CGPoint(x: 0.32, y: 1))
+            let animator = UIViewPropertyAnimator(duration: 0.1, timingParameters: timing)
+            animator.addAnimations { [weak self] in self?.feedback.alpha = 0 }
+            feedbackAnimator = animator
+            animator.startAnimation()
+        }
+    }
+
+    private func clearFeedback() {
+        feedbackAnimator?.stopAnimation(true)
+        feedbackAnimator = nil
+        feedback.layer.removeAllAnimations()
+        showsFeedback = false
+        feedback.alpha = 0
+        isHighlighted = false
     }
 }
 #endif

@@ -82,7 +82,7 @@ public enum SubtitleMatch {
 extension SubtitleDocument {
     /// A source's subtitle file, fetched with the video's request headers (none to a loopback proxy).
     public static func load(_ subtitle: ExternalSubtitle, headers: [String: String], session: URLSession = .shared) async throws -> SubtitleDocument {
-        let data = try await SubtitleFile.download(subtitle.url, headers: headers, session: session)
+        let data = try await subtitle.download(headers: headers, session: session)
         return try SubtitleDocument(id: subtitle.url.absoluteString, name: subtitle.name, language: subtitle.language, data: data, format: subtitle.format)
     }
 

@@ -11,6 +11,7 @@ let activeRequests = null;
 
 let requestHandler = null;
 let inited = null;
+let updateURL = null;
 let initedResolve;
 const initedPromise = new Promise(resolve => { initedResolve = resolve; });
 
@@ -26,8 +27,11 @@ function send(eventName, data) {
             initedResolve();
             return resolve();
         }
-        // Update notices from the script's author are not shown.
-        if (eventName === EVENT_NAMES.updateAlert) return resolve();
+        // Retain only the author's address; the listener decides when to update.
+        if (eventName === EVENT_NAMES.updateAlert) {
+            if (typeof data?.updateUrl === 'string' && data.updateUrl.length <= 4096 && /^https?:\/\//i.test(data.updateUrl)) updateURL = data.updateUrl;
+            return resolve();
+        }
         reject(new Error('The event is not supported: ' + eventName));
     });
 }
@@ -162,6 +166,7 @@ globalThis.lx = Object.freeze({
 });
 
 globalThis.__lx = {
+    get updateURL() { return updateURL; },
     /// Runs the script as LX does (a classic script, not a module) and waits for its inited event.
     /// Answers {sources: {tx: ['128k', ...], ...}} with the sources that resolve music URLs.
     async load() {
@@ -179,7 +184,7 @@ globalThis.__lx = {
                 }
             }
             if (!requestHandler) return { error: 'The source registered no request handler' };
-            return { sources, actions };
+            return { sources, actions, updateURL };
         } catch (error) { return { error: String(error?.message || error) }; }
     },
     /// One musicUrl request: {source, quality, musicInfo}. Answers {url} or {error}.
@@ -192,7 +197,7 @@ globalThis.__lx = {
             for (const [name, value] of Object.entries(answer?.headers || {}).slice(0, 64)) {
                 if (typeof value === 'string' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) && !/[\r\n]/.test(value)) headers[name] = value;
             }
-            return { url, headers };
+            return { url, headers, updateURL };
         } catch (error) { return { error: String(error?.message || error).slice(0, 300) }; }
     },
     async lyric(input) {
@@ -200,7 +205,7 @@ globalThis.__lx = {
             const lyric = await invoke(input, 'lyric');
             const encoded = JSON.stringify(lyric);
             if (!encoded || encoded.length > 2000000 || lyric == null) throw new Error('The source returned no lyrics');
-            return {lyric};
+            return {lyric, updateURL};
         } catch (error) { return { error: String(error?.message || error).slice(0, 300) }; }
     },
     cancelAll() {

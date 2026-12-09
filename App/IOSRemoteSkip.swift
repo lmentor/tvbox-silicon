@@ -24,6 +24,7 @@ import TVCore
     @PerceptionIgnored private var input: Input?
     @PerceptionIgnored private var remote: [RemoteEpisodeSkipSegment] = []
     @PerceptionIgnored private var pass = RemoteEpisodeSkipPass()
+    @PerceptionIgnored private var timelineRevision: Int?
     @PerceptionIgnored private var retryAt = Date.distantPast
     @PerceptionIgnored private var attempts = 0
     private struct Input: Equatable {
@@ -44,7 +45,7 @@ import TVCore
     func stop() {
         generation = UUID(); task?.cancel(); task = nil; input = nil
         remote = []; segments = []; status = ""; notice = nil; pendingAction = nil; panelRequested = false; channel = nil; lookup = TMDBLookup()
-        pass = RemoteEpisodeSkipPass(); attempts = 0; retryAt = .distantPast
+        pass = RemoteEpisodeSkipPass(); timelineRevision = nil; attempts = 0; retryAt = .distantPast
     }
     func requestMatch() { panelRequested = true }
     func settingsChanged() {
@@ -112,6 +113,11 @@ import TVCore
     func target(time: Double, duration: Double, playing: Bool, enabled: Bool) -> Double? {
         pass.target(time: time, duration: duration, playing: playing, enabled: enabled, segments: segments)
     }
+    func observeTimeline(time: Double, revision: Int, automatic: Bool) {
+        defer { timelineRevision = revision }
+        guard let previous = timelineRevision, previous != revision, !automatic else { return }
+        pass.userSeek(to: time)
+    }
     func nextAction(time: Double, duration: Double, playing: Bool, enabled: Bool) -> Action? {
         guard pendingAction == nil,
               let target = pass.target(time: time, duration: duration, playing: playing, enabled: enabled, segments: segments),
@@ -141,26 +147,37 @@ import TVCore
         try Task.checkCancellation()
         if lookup.phase == .failed { throw TVError.unsupported("作品信息暂不可用") }
         guard let details = lookup.details, details.id > 0, lookup.phase == .matched,
-              !LocalDetailEpisodeNumbers.isExtra(context.episodeName) else { return nil }
+              !LocalDetailEpisodeNumbers.isExtra(context.episodeName),
+              RemoteEpisodeSkipIdentity.matches(title: context.videoName, year: context.year, episodeName: context.episodeName,
+                matchedTitle: details.name, originalTitle: details.originalName, matchedYear: details.year, chosen: lookup.chosen) else { return nil }
         var result: [String: JSONValue] = ["tmdbId": .number(Double(details.id)), "mediaType": .string(details.mediaType.rawValue)]
+        var releaseMetadata: [String: JSONValue] = [:]
         if details.mediaType == .tv {
-            let explicit = LocalDetailEpisodeNumbers.numbers(context.episodeName)
-            let inferred = LocalDetailEpisodeNumbers.numbers(context.episodeFlag + " " + context.videoName)
             let seasons = details.seasons.filter { $0.number > 0 }
             let selected = lookup.chosen ? details.season?.number : nil
-            let season = selected ?? explicit.season ?? inferred.season ?? (seasons.count == 1 && seasons[0].number == 1 ? 1 : nil)
-            guard let season, season > 0, explicit.season == nil || explicit.season == season,
-                  let known = seasons.first(where: { $0.number == season }), let rawEpisode = explicit.episode else { return nil }
-            var episode = rawEpisode + lookup.offset
-            if lookup.numbering == .absolute {
-                let previous = seasons.filter { $0.number < season }
-                guard previous.count == season - 1, previous.allSatisfy({ $0.episodeCount > 0 }) else { return nil }
-                episode -= previous.reduce(0) { $0 + $1.episodeCount }
+            guard Set(seasons.map(\.number)).count == seasons.count,
+                  let match = RemoteEpisodeSkipIdentity.episode(title: context.videoName, name: context.episodeName,
+                    flag: context.episodeFlag, seasons: Dictionary(uniqueKeysWithValues: seasons.map { ($0.number, $0.episodeCount) }),
+                    selectedSeason: selected, offset: lookup.offset, absolute: lookup.numbering == .absolute) else { return nil }
+            result["season"] = .number(Double(match.season)); result["episode"] = .number(Double(match.episode))
+            if let year = seasons.first(where: { $0.number == match.season })?.year {
+                releaseMetadata["seasonYear"] = .number(Double(year))
             }
-            guard episode > 0, known.episodeCount == 0 || episode <= known.episodeCount else { return nil }
-            result["season"] = .number(Double(season)); result["episode"] = .number(Double(episode))
+            if let season = details.season, season.number == match.season {
+                if let year = season.year { releaseMetadata["seasonYear"] = .number(Double(year)) }
+                if let date = season.episodes.first(where: { $0.number == match.episode })?.airDate,
+                   date.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil,
+                   let year = Int(date.prefix(4)) { releaseMetadata["episodeYear"] = .number(Double(year)) }
+            }
         }
-        var metadata: [String: JSONValue] = [:]
+        let aliases = [details.name, details.originalName].flatMap { name in
+            [name, name.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? name,
+             name.applyingTransform(StringTransform("Simplified-Traditional"), reverse: false) ?? name]
+        }
+        var metadata: [String: JSONValue] = ["title": .string(details.name), "originalTitle": .string(details.originalName),
+                                           "titleAliases": .array(Array(Set(aliases)).sorted().map(JSONValue.string))]
+        metadata.merge(releaseMetadata) { _, new in new }
+        if let year = details.year { metadata["year"] = .number(Double(year)) }
         if let trailer = details.trailer, trailer.site == "IMDb", trailer.key.range(of: #"^tt\d+$"#, options: .regularExpression) != nil {
             metadata["imdbId"] = .string(trailer.key)
         }

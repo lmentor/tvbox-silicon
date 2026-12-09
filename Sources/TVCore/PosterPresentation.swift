@@ -3,6 +3,45 @@ import Foundation
 /// Artwork is independent of a playable address. Extensionless image endpoints remain valid,
 /// while known share pages, video files and malformed provider placeholders do not reach the loader.
 public enum PosterPresentation {
+    /// Cache only immutable URL validity, never media exclusions or Video values.
+    /// Keys own bounded bytes rather than URL objects and their base-URL chains.
+    private final class ImageValidityCache: @unchecked Sendable {
+        struct Key: Hashable {
+            let relative: Data
+            let base: Data?
+            var cost: Int { relative.count + (base?.count ?? 0) }
+        }
+        private struct Entry { let valid: Bool; var access: UInt64 }
+        private let lock = NSLock()
+        private var entries: [Key: Entry] = [:]
+        private var bytes = 0
+        private var access: UInt64 = 0
+        func key(for url: URL) -> Key? {
+            let relative = url.relativeString
+            // Count before copying into Data. Inline and oversized images stay
+            // on their existing path without retaining an additional payload.
+            guard relative.utf8.count <= 8192 else { return nil }
+            let base = url.baseURL?.absoluteURL.absoluteString
+            guard relative.utf8.count + (base?.utf8.count ?? 0) <= 8192 else { return nil }
+            return Key(relative: Data(relative.utf8), base: base.map { Data($0.utf8) })
+        }
+        func value(for key: Key) -> Bool? {
+            lock.lock(); defer { lock.unlock() }
+            guard var entry = entries[key] else { return nil }
+            access &+= 1; entry.access = access; entries[key] = entry
+            return entry.valid
+        }
+        func store(_ valid: Bool, for key: Key) {
+            lock.lock(); defer { lock.unlock() }
+            if entries[key] == nil { bytes += key.cost }
+            access &+= 1; entries[key] = Entry(valid: valid, access: access)
+            while entries.count > 256 || bytes > 1024 * 1024 {
+                guard let oldest = entries.min(by: { $0.value.access < $1.value.access })?.key else { break }
+                bytes -= oldest.cost; entries.removeValue(forKey: oldest)
+            }
+        }
+    }
+    private static let imageValidity = ImageValidityCache()
     /// A merged display key can acquire a different owner after subscription reordering.
     /// Matching for durable artwork uses the stable original catalog identity, with no old-key fallback.
     public static func matchSourceIdentity(origin: URL, sourceKey: String) -> String {
@@ -11,6 +50,16 @@ public enum PosterPresentation {
     }
     public static func imageURL(_ candidate: URL?, excluding mediaAddresses: [String] = []) -> URL? {
         guard let candidate, !mediaAddresses.contains(candidate.absoluteString) else { return nil }
+        guard ["http", "https"].contains(candidate.scheme?.lowercased() ?? ""),
+              let key = imageValidity.key(for: candidate) else {
+            return uncachedImageURL(candidate)
+        }
+        if let valid = imageValidity.value(for: key) { return valid ? candidate : nil }
+        let valid = uncachedImageURL(candidate) != nil
+        imageValidity.store(valid, for: key)
+        return valid ? candidate : nil
+    }
+    private static func uncachedImageURL(_ candidate: URL) -> URL? {
         if candidate.scheme?.lowercased() == "data" {
             return PosterResource.inlineImageData(for: candidate) == nil ? nil : candidate
         }

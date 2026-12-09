@@ -86,9 +86,9 @@ import TVCore
 
     init(defaults: UserDefaults = .standard, bundle: Bundle = .main) {
         self.defaults = defaults
-        let current = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
-        let build = Int(bundle.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
-        let address = ReleaseFeed.address
+        var current = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+        var build = Int(bundle.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
+        var address = ReleaseFeed.address
         self.current = current
         self.build = build
         self.address = address

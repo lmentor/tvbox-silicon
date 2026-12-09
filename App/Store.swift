@@ -19,10 +19,11 @@ import TVCore
     let musicBrowse = MusicBrowseModel(sources: MusicBrowseModel.defaultSources() + [MusicExtensionCatalog()])
     let recommendationModel = RecommendationModel()
     let playbackHistory: PlaybackHistory
+    let followedShows: FollowedShows
     let playbackDefaults: UserDefaults
     let hiddenSources: HiddenSources
     let sourceOrder: SourceOrder
-    /// Keeps the viewer's library the same on their other devices when using the standard preferences.
+    /// Keeps the viewer's library the same on their other devices.
     let cloudSync: CloudSync?
     /// The history entry being resumed; another entry, or leaving the page, replaces or cancels it.
     private(set) var resumingHistoryID: String?
@@ -45,6 +46,7 @@ import TVCore
             homeSourceCache = nil
             groupsCache = [:]
             subscriptionRevision &+= 1
+            historySourcesRevision &+= 1
         }
     }
     /// Cheap navigation identity for each merged catalog replacement. Tabs do
@@ -55,29 +57,40 @@ import TVCore
     /// What to call the subscription being added; empty shows where it lives instead.
     var subscriptionName = ""
     /// Every subscription the viewer added, in the order they merge.
-    var subscriptions: [SubscriptionEntry] = []
+    var subscriptions: [SubscriptionEntry] = [] { didSet { historySourcesRevision &+= 1 } }
+    @PerceptionIgnored private let historyProjection = LocalHistoryProjection()
+    private var historySourcesRevision: UInt64 = 0
     /// Library ownership follows the enabled subscription, including every enabled Python source
     /// and local playback. Source selection cannot move progress into another library.
     var historySubscriptions: [SubscriptionEntry] {
         subscriptions.filter { $0.enabled && localSourceGroups[$0.address] != .python }
     }
-    var historyScope: String? { historySubscriptions.first?.address }
+    var historyScope: String? {
+        subscriptions.first { $0.enabled && localSourceGroups[$0.address] != .python }?.address
+    }
     var visibleHistory: [PlaybackHistoryEntry] {
-        let entries = playbackHistory.entries(in: historyScope)
-        guard !entries.isEmpty else { return [] }
-        let sources = enabledHistorySourceIdentities
-        var origins: [URL: URL] = [:]
-        return entries.filter { entry in
-            let context = entry.context
-            if LocalMediaLibrary.isLocalSource(context.sourceKey) || context.sourceKey == CloudFiles.sourceKey { return true }
-            let identity: URL
-            if let known = origins[context.origin] { identity = known }
-            else {
-                identity = PlaybackHistoryContext.sourceIdentity(context.origin)
-                origins[context.origin] = identity
+        historyProjection.visible(entries: playbackHistory.entries, scope: historyScope,
+                                  sourcesRevision: historySourcesRevision, telegram: TelegramLibrary.shared.records) {
+            let entries = playbackHistory.entries(in: historyScope)
+            guard !entries.isEmpty else { return [] }
+            let sources = enabledHistorySourceIdentities
+            var origins: [URL: URL] = [:]
+            return entries.filter { entry in
+                let context = entry.context
+                if LocalMediaLibrary.isLocalSource(context.sourceKey) || context.sourceKey == CloudFiles.sourceKey { return true }
+                if context.sourceKey.hasPrefix(TelegramSource.keyPrefix) { return telegramHistoryChannel(context) != nil }
+                let identity: URL
+                if let known = origins[context.origin] { identity = known }
+                else {
+                    identity = PlaybackHistoryContext.sourceIdentity(context.origin)
+                    origins[context.origin] = identity
+                }
+                return historySourceEnabled(context, identity: identity, sources: sources)
             }
-            return historySourceEnabled(context, identity: identity, sources: sources)
         }
+    }
+    func watchHistories(origin: URL, sourceKey: String, videoIDs: Set<String>) -> [PlaybackHistoryEntry] {
+        historyProjection.matching(visibleHistory, origin: origin, sourceKey: sourceKey, videoIDs: videoIDs)
     }
     /// Snapshot once per history read; progress changes do not alter provider membership.
     /// Rebuilding from current catalogs keeps disable/remove/refresh checks immediate.
@@ -91,6 +104,7 @@ import TVCore
     /// finish an in-flight resume. A refresh may remove a title; its provider still owns the row.
     private func historySourceEnabled(_ context: PlaybackHistoryContext) -> Bool {
         if LocalMediaLibrary.isLocalSource(context.sourceKey) || context.sourceKey == CloudFiles.sourceKey { return true }
+        if context.sourceKey.hasPrefix(TelegramSource.keyPrefix) { return telegramHistoryChannel(context) != nil }
         return historySourceEnabled(context, identity: PlaybackHistoryContext.sourceIdentity(context.origin),
                                     sources: enabledHistorySourceIdentities)
     }
@@ -107,7 +121,7 @@ import TVCore
                        resumePosition: channel.resumePosition, subtitles: channel.subtitles, playback: channel.playback)
     }
     /// Independent subscription/Python management, including migration of existing lone scripts.
-    var localSourceGroups: [String: LocalSourceGroup] = [:]
+    var localSourceGroups: [String: LocalSourceGroup] = [:] { didSet { historySourcesRevision &+= 1 } }
     var subscriptionAutoUpdateEnabled: Bool {
         didSet {
             guard subscriptionAutoUpdateEnabled != oldValue else { return }
@@ -127,7 +141,11 @@ import TVCore
     /// Why a subscription last failed to refresh, by address; its last good copy stays in use.
     var subscriptionErrors: [String: String] = [:]
     /// The last good copy of each subscription, by address.
-    private(set) var documents: [String: Subscription] = [:]
+    private(set) var documents: [String: Subscription] = [:] { didSet { historySourcesRevision &+= 1 } }
+    @PerceptionIgnored private var subscriptionStartupInput: SubscriptionStartupSnapshot.Input?
+    @PerceptionIgnored private var subscriptionStartupTask: Task<SubscriptionStartupSnapshot, Never>?
+    @PerceptionIgnored private var subscriptionStartupID = UUID()
+    @PerceptionIgnored private var subscriptionStartupExcluded = Set<String>()
     let favorites: Favorites
     var importing = false {
         didSet { if oldValue && !importing && subscriptionUpdateTask == nil { requestAutomaticSubscriptionUpdate() } }
@@ -166,6 +184,7 @@ import TVCore
     /// Set while a listening source's episode goes to the video player on purpose.
     @PerceptionIgnored private var playsAsVideo = false
     var playbackCatalog: PlaybackCatalog?
+    @PerceptionIgnored private let playbackCatalogCache = PlaybackCatalogCacheWriter()
     /// The Cloud Files folder the playing file came from; its next file plays after it.
     var filesFolder: CloudFilesFolder?
     var resolvingEpisode: Episode?
@@ -176,6 +195,13 @@ import TVCore
     private var episodeRequest = UUID()
     private var episodeTask: Task<Void, Never>?
     var section: AppSection = .home
+    /// nil opens the aggregate TG video page; an id limits browsing to that channel.
+    var telegramChannelID: String?
+    func selectTelegramChannel(_ id: String?) {
+        cancelResume()
+        telegramChannelID = id
+        section = .telegram
+    }
     /// The Mac sidebar folds away while the manga reader fills the window, and comes back when it closes.
     /// macOS 26 floats the sidebar over the page, so it covered the left part of every comic page.
     var hidesSidebar = false
@@ -194,12 +220,16 @@ import TVCore
     var hiddenSections: [AppSection] {
         var hidden: [AppSection] = extrasUnlocked ? [] : [.music]
         if MangaStore.shared.repositories.isEmpty { hidden.append(.manga) }
+        if NovelStore.shared.lists.isEmpty { hidden.append(.novels) }
         return hidden
     }
     private let defaults: UserDefaults
     var backupDefaults: UserDefaults { defaults }
     private let http = HTTPClient()
     @PerceptionIgnored private var restoredLocalSources = Set<String>()
+    @PerceptionIgnored private var localSourceMigrationTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+    @PerceptionIgnored private var backupSourceActivationTask: Task<Void, Never>?
+    @PerceptionIgnored private var backupSourceActivationID = UUID()
     @PerceptionIgnored private let subscriptionUpdateSchedule: SubscriptionUpdateSchedule
     @PerceptionIgnored private var subscriptionUpdateFingerprints: [String: SubscriptionUpdateFingerprint]
     @PerceptionIgnored private var subscriptionUpdateTask: Task<Void, Never>?
@@ -247,43 +277,34 @@ import TVCore
         sourceOrder = SourceOrder(defaults: playbackDefaults)
         cloudSync = defaults === UserDefaults.standard ? CloudSync() : nil
         favorites = Favorites(defaults: defaults)
+        followedShows = FollowedShows(defaults: defaults)
         favorites.isEnabled = true
         playbackHistory.isEnabled = true
         autoPlayNext = defaults.object(forKey: "autoPlayNextEpisode") == nil || defaults.bool(forKey: "autoPlayNextEpisode")
         let saved = defaults.data(forKey: "subscriptions").flatMap { try? JSONDecoder().decode([SubscriptionEntry].self, from: $0) }
-        var entries = saved ?? [], copies: [String: Subscription] = [:]
-        for entry in entries {
-            if let data = try? Data(contentsOf: Self.file(for: entry)),
-               let value = try? JSONDecoder().decode(Subscription.self, from: data) { copies[entry.address] = value }
-        }
-        // Builds before several subscriptions kept one, in subscription.json, and before that in defaults.
-        let legacyAddress = saved == nil ? defaults.string(forKey: "subscriptionAddress") : nil
-        let legacy = legacyAddress == nil ? nil : (try? Data(contentsOf: Self.legacyFile)) ?? defaults.data(forKey: "subscription")
-        if let legacyAddress {
-            entries = [SubscriptionEntry(address: legacyAddress)]
-            copies[legacyAddress] = legacy.flatMap { try? JSONDecoder().decode(Subscription.self, from: $0) }
-        }
-        documents = copies
+        let legacyAddress = defaults.string(forKey: "local.subscription.pendingLegacyAddress")
+            ?? (saved == nil ? defaults.string(forKey: "subscriptionAddress") : nil)
+        let entries = saved ?? legacyAddress.map { [SubscriptionEntry(address: $0)] } ?? []
         var restoredGroups = defaults.data(forKey: "localSourceGroups").flatMap { try? JSONDecoder().decode([String: LocalSourceGroup].self, from: $0) } ?? [:]
-        for entry in entries where restoredGroups[entry.address] == nil {
-            let sites = copies[entry.address]?.sites ?? []
-            restoredGroups[entry.address] = (!sites.isEmpty && sites.allSatisfy { $0.runtime == .python }) || URL(string: entry.address)?.pathExtension.lowercased() == "py" ? .python : .subscription
+        for entry in entries where restoredGroups[entry.address] == nil && URL(string: entry.address)?.pathExtension.lowercased() == "py" {
+            restoredGroups[entry.address] = .python
         }
         localSourceGroups = restoredGroups
-        let loadedSubscriptions = LocalSourcePolicy.normalized(entries, groups: restoredGroups)
-        subscriptions = loadedSubscriptions
-        let cloud = (try? Data(contentsOf: Self.cloudFile)).flatMap { try? JSONDecoder().decode(Subscription.self, from: $0) }.flatMap { CloudSources.accepts($0) ? $0 : nil }
-        cloudDocument = cloud
-        CloudSources.current = cloud
+        // Unknown legacy groups need their documents before normalization, or an
+        // enabled Python source could be mistaken for a second subscription.
+        subscriptions = entries
         subscriptionAddress = ""
-        if persistsChanges, let legacyAddress {
-            if let legacy, copies[legacyAddress] != nil { try? Self.save(legacy, to: Self.file(for: entries[0])) }
-            saveSubscriptionList()
-            try? FileManager.default.removeItem(at: Self.legacyFile)
-            defaults.removeObject(forKey: "subscription")
+        // A rename/reorder can persist the modern list before disk migration
+        // finishes. Keep its same-address fallback durable across that relaunch.
+        if persistsChanges, saved == nil, let legacyAddress {
+            defaults.set(legacyAddress, forKey: "local.subscription.pendingLegacyAddress")
         }
+        subscriptionStartupInput = .init(entries: entries, groups: localSourceGroups, directory: Self.subscriptionDirectory,
+                                         legacyAddress: legacyAddress,
+                                         legacyData: legacyAddress == nil ? nil : defaults.data(forKey: "subscription"),
+                                         migratesLegacy: persistsChanges)
         rebuildSubscription(resetting: false)
-        searchModel.currentCatalog = { [weak self] in self?.subscription ?? LocalSearchManga.catalog }
+        searchModel.currentCatalog = { [weak self] in self?.subscription ?? LocalSearchManga.catalog ?? TelegramSource.searchCatalog }
         // Signing in to a drive or adding a server adds its source; signing out or removing one takes it away.
         cloudDrivesObserver = NotificationCenter.default.addObserver(forName: CloudFiles.drivesChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshCloudFilesSources() }
@@ -311,6 +332,16 @@ import TVCore
         return AudioSources.queue(video: catalog.video, from: episode, site: catalog.client.site, origin: catalog.client.origin)
     }
 
+    /// Plays Legado audiobook chapters through the retained native music queue.
+    func listen(to book: NovelBook, chapters: [NovelChapter], from index: Int, at seconds: Double?) {
+        let queue = NovelListening.queue(book: book, chapters: chapters, from: index)
+        guard !queue.tracks.isEmpty else { return }
+        music.play(queue, at: seconds.flatMap { $0 > 1 ? $0 : nil })
+        #if os(iOS)
+        music.presentsPlayer = true
+        #endif
+    }
+
     /// Plays the queue from the channel's stream, where this chapter stopped last time.
     private func listen(_ queue: MusicQueue, from channel: Channel) {
         var position = channel.resumePosition
@@ -331,6 +362,11 @@ import TVCore
             return try await self.resolveListening(source)
         }
         music.recordSource = { [weak self] source, position, duration in
+            if let item = NovelListening.item(source) {
+                NovelStore.shared.record(item.book, chapter: item.chapter, count: item.count,
+                                         position: duration > 0 ? position / duration : 0, seconds: position)
+                return
+            }
             guard let self else { return }
             var context = source.context; context.historyScope = self.historyScope ?? ""
             self.playbackHistory.record(context, position: position, duration: duration)
@@ -355,6 +391,7 @@ import TVCore
 
     /// A chapter's stream from its source, as Continue Watching gets an episode's.
     private func resolveListening(_ source: MusicSourceEpisode) async throws -> Channel {
+        if let item = NovelListening.item(source) { return try await NovelListening.channel(for: item) }
         var context = source.context
         context.historyScope = historyScope ?? ""
         guard let client = historyClient(PlaybackHistoryEntry(context: context, position: 0, duration: 0, updatedAt: Date())) else {
@@ -419,26 +456,207 @@ import TVCore
         let archives = subscription.pluginArchives
         Task { await PluginLocator.shared.use(archives) }
     }
-    /// Rebuilds owned source adapters once per launch and fetches missing remote subscriptions.
-    func restoreSubscription() async {
-        let active = subscriptions.filter(\.enabled)
-        let owned = active.filter { URL(string: $0.address)?.host()?.lowercased() == "sources.yingxia.invalid" && !restoredLocalSources.contains($0.address) }
+    /// Concurrent startup/restore/import callers share one worker. Cancelling a
+    /// caller does not cancel the saved catalog needed by the remaining callers.
+    func loadSavedSubscriptions() async {
+        guard let input = subscriptionStartupInput else { return }
+        let request = subscriptionStartupID
+        let task: Task<SubscriptionStartupSnapshot, Never>
+        if let existing = subscriptionStartupTask { task = existing }
+        else {
+            task = Task.detached(priority: .userInitiated) { SubscriptionStartupSnapshot.load(input) }
+            subscriptionStartupTask = task
+        }
+        let snapshot = await task.value
+        defer { snapshot.discardStagedLegacyFile() }
+        guard request == subscriptionStartupID, subscriptionStartupInput != nil else { return }
+        subscriptionStartupInput = nil
+        subscriptionStartupTask = nil
+        let oldGroups = localSourceGroups, oldEntries = subscriptions
+        var adopted = Set<String>()
+        for entry in subscriptions where !subscriptionStartupExcluded.contains(entry.address) {
+            if documents[entry.address] == nil, let document = snapshot.documents[entry.address] {
+                documents[entry.address] = document
+                adopted.insert(entry.address)
+            }
+            if localSourceGroups[entry.address] == nil {
+                localSourceGroups[entry.address] = snapshot.inferredGroups[entry.address]
+            }
+        }
+        subscriptionStartupExcluded.removeAll()
+        subscriptions = LocalSourcePolicy.normalized(subscriptions, groups: localSourceGroups)
+        if cloudDocument == nil {
+            cloudDocument = snapshot.cloudDocument
+            CloudSources.current = snapshot.cloudDocument
+        }
+        if persistsChanges, let legacyAddress = input.legacyAddress,
+           adopted.contains(legacyAddress),
+           let entry = subscriptions.first(where: { $0.address == legacyAddress }) {
+            do {
+                // Staging already wrote the bytes on the worker; only the atomic
+                // ownership-checked rename remains before committing metadata.
+                if snapshot.legacyNeedsMigration {
+                    guard let staged = snapshot.stagedLegacyFile else { throw CocoaError(.fileWriteUnknown) }
+                    let destination = Self.file(for: entry)
+                    if FileManager.default.fileExists(atPath: destination.path) {
+                        _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged)
+                    } else { try FileManager.default.moveItem(at: staged, to: destination) }
+                }
+                saveSubscriptionList()
+                retireLegacySubscription(legacyAddress)
+            } catch {
+                // Keep the old file/defaults so another launch can retry migration.
+            }
+        } else if input.legacyAddress == nil, oldGroups != localSourceGroups || oldEntries != subscriptions {
+            saveSubscriptionList()
+        }
+        let prepared = snapshot.catalogForAdoption(entries: subscriptions, groups: localSourceGroups,
+                                                   adopted: adopted, documentCount: documents.count)
+        rebuildSubscription(resetting: false, preparedCatalog: prepared)
+    }
+
+    private func retireLegacySubscription(_ address: String) {
+        guard persistsChanges, defaults.string(forKey: "local.subscription.pendingLegacyAddress") == address else { return }
+        defaults.removeObject(forKey: "local.subscription.pendingLegacyAddress")
+        defaults.removeObject(forKey: "subscription")
+        try? FileManager.default.removeItem(at: Self.legacyFile)
+    }
+
+    private func invalidateSavedSubscriptions() {
+        subscriptionStartupID = UUID()
+        for migration in localSourceMigrationTasks.values { migration.task.cancel() }
+        localSourceMigrationTasks.removeAll()
+        subscriptionStartupInput = nil
+        subscriptionStartupTask?.cancel()
+        subscriptionStartupTask = nil
+        subscriptionStartupExcluded.removeAll()
+    }
+
+    #if os(iOS)
+    /// A CatPaw subscription shares one worker among its sites. Start that worker
+    /// while the viewer is choosing a site; the worker pool coalesces a racing tap.
+    func prepareSelectedSubscriptionRuntime() async {
+        guard !Task.isCancelled, !restoringBackup, !backupRecoveryRequired,
+              let selected = historySubscriptions.first, let document = documents[selected.address],
+              let site = document.sites.first(where: { $0.isCatPawOpen && $0.runtime == .javascript }),
+              let bundle = try? site.scriptURL(origin: site.origin(or: document.origin)),
+              LocalSourceLibrary.profileIdentity(at: bundle) != nil else { return }
+        _ = try? await EmbeddedNodeHost.shared.request(site: site, bundleURL: bundle,
+            params: ["catPrepareOnly": "1"], http: http, origin: site.origin(or: document.origin))
+    }
+    #endif
+
+    /// Reuses verified saved bundle catalogs without restarting their runtime.
+    /// Old adapter catalogs migrate in the background; missing copies still hydrate.
+    func restoreSubscription(selecting groups: Set<LocalSourceGroup>? = nil) async {
+        await loadSavedSubscriptions()
+        guard !Task.isCancelled, !importing, !restoringBackup, !backupRecoveryRequired else { return }
+        let active = subscriptions.filter {
+            $0.enabled && (groups == nil || groups!.contains(localSourceGroups[$0.address] ?? .subscription))
+        }
+        let candidates = active.filter { URL(string: $0.address)?.host()?.lowercased() == "sources.yingxia.invalid" && !restoredLocalSources.contains($0.address) }
+        let generation = subscriptionStartupID
+        var owned: [SubscriptionEntry] = []
+        for entry in candidates {
+            let cached = documents[entry.address]
+            let policy = (try? await LocalSourceLibrary.shared.catalogRestorePolicy(address: entry.address, cached: cached)) ?? .reload
+            guard !Task.isCancelled, generation == subscriptionStartupID,
+                  !importing, !restoringBackup, !backupRecoveryRequired else { return }
+            guard subscriptions.contains(where: { $0.address == entry.address && $0.enabled }),
+                  documents[entry.address]?.importedAt == cached?.importedAt,
+                  documents[entry.address]?.raw == cached?.raw else { continue }
+            switch policy {
+            case .reuse, .migrate:
+                restoredLocalSources.insert(entry.address)
+                subscriptionErrors[entry.address] = nil
+                if case .migrate = policy, let cached { migrateLocalSubscription(entry, cached: cached) }
+            case .reload:
+                owned.append(entry)
+            }
+        }
         let missing = active.filter { documents[$0.address] == nil && URL(string: $0.address)?.host()?.lowercased() != "sources.yingxia.invalid" }
-        guard !importing, !owned.isEmpty || !missing.isEmpty else { return }
+        guard !importing, !restoringBackup, !backupRecoveryRequired, !owned.isEmpty || !missing.isEmpty else { return }
         importing = true
         defer { importing = false }
         for entry in owned {
             restoredLocalSources.insert(entry.address)
             do {
                 let value = try await LocalSourceLibrary.shared.storedSubscription(address: entry.address, http: http)
+                try Task.checkCancellation()
                 if subscriptions.contains(where: { $0.address == entry.address && $0.enabled }) { keep(value, for: entry) }
             } catch { subscriptionErrors[entry.address] = error.localizedDescription }
         }
-        if !owned.isEmpty { rebuildSubscription() }
+        if !owned.isEmpty { rebuildSubscription(resetting: false) }
         if !missing.isEmpty { await fetch(missing) }
     }
+
+    private func migrateLocalSubscription(_ entry: SubscriptionEntry, cached: Subscription) {
+        guard localSourceMigrationTasks[entry.address] == nil else { return }
+        let generation = subscriptionStartupID, http = http, request = UUID()
+        let task = Task { [weak self] in
+            defer {
+                if self?.localSourceMigrationTasks[entry.address]?.id == request {
+                    self?.localSourceMigrationTasks[entry.address] = nil
+                }
+            }
+            let result: Result<Subscription, Error>
+            do { result = .success(try await LocalSourceLibrary.shared.storedSubscription(address: entry.address, http: http)) }
+            catch { result = .failure(error) }
+            guard let self, !Task.isCancelled, generation == self.subscriptionStartupID,
+                  self.localSourceMigrationTasks[entry.address]?.id == request,
+                  !self.importing, !self.restoringBackup, !self.backupRecoveryRequired,
+                  self.subscriptions.contains(where: { $0.address == entry.address && $0.enabled }),
+                  let current = self.documents[entry.address],
+                  current.origin == cached.origin, current.importedAt == cached.importedAt,
+                  current.raw == cached.raw else { return }
+            switch result {
+            case .success(let value):
+                self.keep(value, for: entry)
+                self.rebuildSubscription(resetting: false)
+            case .failure(let error):
+                self.subscriptionErrors[entry.address] = error.localizedDescription
+            }
+        }
+        localSourceMigrationTasks[entry.address] = (request, task)
+    }
+    /// Start only after the transaction releases its gates. Saved remote links
+    /// become usable catalogs independently of automatic-update preferences;
+    /// a network failure stays on that source and cannot undo a valid restore.
+    func hydrateRestoredSubscriptions(_ categories: Set<LocalBackupCategory>) async {
+        var groups = Set<LocalSourceGroup>()
+        if categories.contains(.sources) { groups.insert(.subscription) }
+        if categories.contains(.python) { groups.insert(.python) }
+        guard !groups.isEmpty else { return }
+        // Finishing the transaction may also release a user-enabled automatic
+        // update. Let its import ownership finish before hydrating Python too.
+        await subscriptionUpdateTask?.value
+        guard !Task.isCancelled else { return }
+        await restoreSubscription(selecting: groups)
+    }
+    func scheduleBackupSourceActivation(_ categories: Set<LocalBackupCategory>) {
+        guard !categories.isDisjoint(with: [.sources, .python]) else { return }
+        backupSourceActivationTask?.cancel()
+        let request = UUID(); backupSourceActivationID = request
+        backupSourceActivationTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.backupSourceActivationID == request { self.backupSourceActivationTask = nil } }
+            await self.hydrateRestoredSubscriptions(categories)
+        }
+    }
+    @PerceptionIgnored private var managedSubscriptionsCache: (entries: [SubscriptionEntry], groups: [String: LocalSourceGroup], rows: [LocalSourceGroup: [SubscriptionEntry]])?
+    @PerceptionIgnored var localHomeSourcesCache: (revision: UInt64, hiddenRevision: Int, orderRevision: Int, groups: [LocalSourceGroup: [Site]])?
+    var localSourceMembershipRevision: UInt64 { historySourcesRevision }
     func managedSubscriptions(in group: LocalSourceGroup) -> [SubscriptionEntry] {
-        subscriptions.filter { (localSourceGroups[$0.address] ?? .subscription) == group }
+        // The panel reads the same rows for its menu, title and configuration
+        // button. Exact snapshots retain names/order/enabled flags across reads.
+        if let cached = managedSubscriptionsCache,
+           cached.entries == subscriptions, cached.groups == localSourceGroups { return cached.rows[group] ?? [] }
+        var rows: [LocalSourceGroup: [SubscriptionEntry]] = [:]
+        for entry in subscriptions {
+            rows[localSourceGroups[entry.address] ?? .subscription, default: []].append(entry)
+        }
+        managedSubscriptionsCache = (subscriptions, localSourceGroups, rows)
+        return rows[group] ?? []
     }
     /// The app marks readiness only after backup recovery and local adapter restoration.
     /// Scene callbacks before that point remember foreground state without starting I/O.
@@ -466,6 +684,8 @@ import TVCore
         }
     }
     private func checkAutomaticSubscriptionUpdates() async {
+        await loadSavedSubscriptions()
+        guard !Task.isCancelled, !restoringBackup, !backupRecoveryRequired else { return }
         guard subscriptionUpdatesReady, subscriptionUpdatesForeground, subscriptionAutoUpdateEnabled,
               !importing, !restoringBackup, !backupRecoveryRequired else { return }
         importing = true
@@ -530,6 +750,8 @@ import TVCore
     }
     func importLocalSources(_ urls: [URL], group: LocalSourceGroup, containingFolder: URL? = nil, name: String? = nil,
                             importingCopy: Bool = false) async {
+        await loadSavedSubscriptions()
+        guard !Task.isCancelled, !restoringBackup, !backupRecoveryRequired else { return }
         guard !importing else { return }
         importing = true; importError = nil; notice = nil
         defer { importing = false }
@@ -543,7 +765,8 @@ import TVCore
     /// that would otherwise race the next file's asynchronous validation.
     func importLocalDocuments(_ selection: LocalDocumentSelection, group: LocalSourceGroup, name: String? = nil,
                               progress: (Int, Int, String) -> Void = { _, _, _ in }) async -> LocalDocumentBatchReport {
-        guard !importing, !restoringBackup, !backupRecoveryRequired else {
+        await loadSavedSubscriptions()
+        guard !Task.isCancelled, !importing, !restoringBackup, !backupRecoveryRequired else {
             return await selection.importDocuments(progress: progress) { _, _ in
                 throw TVError.unsupported("另一个来源正在导入或更新，请稍后重试此文件")
             }
@@ -572,6 +795,8 @@ import TVCore
     /// to that entry; unlike an Add operation, an update must not change them.
     func replaceLocalDocuments(_ selection: LocalDocumentSelection, entry: SubscriptionEntry) async throws -> String {
         defer { selection.release() }
+        await loadSavedSubscriptions()
+        try Task.checkCancellation()
         guard !importing, !restoringBackup, !backupRecoveryRequired else {
             throw TVError.unsupported("另一个来源正在导入或更新，请稍后重试此文件")
         }
@@ -668,6 +893,8 @@ import TVCore
         }
     }
     func refreshSourceGroup(_ group: LocalSourceGroup) async {
+        await loadSavedSubscriptions()
+        guard !Task.isCancelled, !restoringBackup, !backupRecoveryRequired else { return }
         guard !importing else { return }
         importing = true; importError = nil
         defer { importing = false }
@@ -677,6 +904,8 @@ import TVCore
         importError = failures.isEmpty ? nil : failures.joined(separator: "\n")
     }
     func refreshSource(_ entry: SubscriptionEntry) async {
+        await loadSavedSubscriptions()
+        guard !Task.isCancelled, !restoringBackup, !backupRecoveryRequired else { return }
         guard !importing else { return }
         importing = true; importError = nil
         defer { importing = false }
@@ -711,6 +940,8 @@ import TVCore
     /// `address` is one typed in Settings, or one a link or a file handed over; `name` labels it the way a
     /// typed name does, and stays empty for a file.
     func importSubscription(address: String? = nil, name: String? = nil) async {
+        await loadSavedSubscriptions()
+        guard !Task.isCancelled, !restoringBackup, !backupRecoveryRequired else { return }
         let proposed = address ?? subscriptionAddress
         if let url = try? WebAddress.resolve(proposed), url.pathExtension.lowercased() == "py" || url.pathExtension.lowercased() == "md5" || url.lastPathComponent == "index.js" {
             await importLocalSources([url], group: url.pathExtension.lowercased() == "py" ? .python : .subscription, name: name)
@@ -762,6 +993,8 @@ import TVCore
     /// Adds a subscription, or one spider script, from a file the viewer picked. The file is copied
     /// into the app (see `ImportedFiles`) and then added like an address.
     func importSubscriptionFile(_ file: URL) async {
+        await loadSavedSubscriptions()
+        guard !Task.isCancelled, !restoringBackup, !backupRecoveryRequired else { return }
         if ["py", "zip", "md5"].contains(file.pathExtension.lowercased()) || file.lastPathComponent == "index.js" || (try? file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
             await importLocalSources([file], group: file.pathExtension.lowercased() == "py" ? .python : .subscription)
             return
@@ -780,6 +1013,8 @@ import TVCore
     }
     /// Fetches every enabled subscription again; one that fails keeps its last good copy.
     func refreshSubscriptions() async {
+        await loadSavedSubscriptions()
+        guard !Task.isCancelled, !restoringBackup, !backupRecoveryRequired else { return }
         guard !importing else { return }
         importing = true; importError = nil; notice = nil
         defer { importing = false }
@@ -789,6 +1024,8 @@ import TVCore
         if failed > 0 { notice = L10n.text("%lld subscriptions could not be refreshed; their last copies stay in use.", failed) }
     }
     func setSubscription(_ entry: SubscriptionEntry, enabled: Bool) async {
+        await loadSavedSubscriptions()
+        guard !Task.isCancelled, !restoringBackup, !backupRecoveryRequired else { return }
         guard !importing, subscriptions.contains(where: { $0.address == entry.address }) else { return }
         if enabled, documents[entry.address] == nil {
             importing = true
@@ -829,6 +1066,8 @@ import TVCore
         guard !removed.isEmpty else { return }
         subscriptions.removeAll { addresses.contains($0.address) }
         for entry in removed {
+            if subscriptionStartupInput != nil { subscriptionStartupExcluded.insert(entry.address) }
+            retireLegacySubscription(entry.address)
             documents[entry.address] = nil; subscriptionErrors[entry.address] = nil
             localSourceGroups[entry.address] = nil
             subscriptionUpdateFingerprints[entry.address] = nil
@@ -909,12 +1148,16 @@ import TVCore
         rebuildSubscription()
     }
     private func keep(_ value: Subscription, for entry: SubscriptionEntry) {
+        if subscriptionStartupInput != nil { subscriptionStartupExcluded.insert(entry.address) }
         documents[entry.address] = value
         // A manual import/refresh changes the baseline too. Establish its raw MD5
         // on the next check instead of comparing against an older document's hash.
         if subscriptionUpdateFingerprints.removeValue(forKey: entry.address) != nil { saveSubscriptionUpdateFingerprints() }
         subscriptionErrors[entry.address] = nil
-        if persistsChanges, let data = try? JSONEncoder().encode(value) { try? Self.save(data, to: Self.file(for: entry)) }
+        if persistsChanges, let data = try? JSONEncoder().encode(value) {
+            do { try Self.save(data, to: Self.file(for: entry)); retireLegacySubscription(entry.address) }
+            catch { }
+        }
     }
     private func saveSubscriptionList() {
         guard persistsChanges else { return }
@@ -926,6 +1169,7 @@ import TVCore
     /// Keeping prior cached documents allows an undo without network or scripts.
     func applyBackupSubscriptions(_ incoming: [SubscriptionEntry], groups: [String: LocalSourceGroup], replacing: Bool, activate: Bool = false,
                                   restoredDocuments: [String: Subscription]? = nil) throws {
+        invalidateSavedSubscriptions()
         var next = replacing ? [] : subscriptions
         for var entry in incoming {
             if !activate { entry.enabled = false }
@@ -948,6 +1192,10 @@ import TVCore
         next = LocalSourcePolicy.normalized(next, groups: nextGroups)
         let data = try JSONEncoder().encode(next), groupData = try JSONEncoder().encode(nextGroups)
         defaults.set(data, forKey: "subscriptions"); defaults.set(groupData, forKey: "localSourceGroups")
+        if let pending = defaults.string(forKey: "local.subscription.pendingLegacyAddress"),
+           replacing || incoming.contains(where: { $0.address == pending }) {
+            retireLegacySubscription(pending)
+        }
         subscriptions = next; localSourceGroups = nextGroups
         if let restoredDocuments { documents = restoredDocuments }
         else if replacing && !activate {
@@ -965,17 +1213,207 @@ import TVCore
         cloudSync?.changed("subscriptions")
     }
     func stopForBackupRestore() {
+        invalidateSavedSubscriptions()
+        playbackCatalogCache.cancelPending()
         cancelResume(); cancelEpisodeSelection(); music.stop(); playing = nil
         localReading?.close(); localReading = nil
         #if os(iOS)
         PlaybackSession.current?.stop()
         #endif
     }
+    /// Called with the coordinator's write/sync gates held, before either a
+    /// snapshot or file replacement. Drain owners before touching their files.
+    func prepareForBackupMigration(_ categories: Set<LocalBackupCategory>) async throws {
+        await loadSavedSubscriptions()
+        try Task.checkCancellation()
+        if categories.contains(.telegram) { TelegramLibrary.shared.prepareForBackupMigration() }
+        let update = subscriptionUpdateTask, cloud = cloudFetch
+        let activation = backupSourceActivationTask
+        let resume = resumeTask, episode = episodeTask
+        subscriptionUpdateRequested = false
+        update?.cancel(); cloud?.cancel(); activation?.cancel()
+        stopForBackupRestore()
+        searchModel.reset(); recommendationModel.reset()
+        if categories.isDisjoint(with: [.music, .accounts]) { musicSearch.clear() }
+        await update?.value; await cloud?.value; await activation?.value
+        await resume?.value; await episode?.value
+        await playbackCatalogCache.flush()
+        subscriptionUpdateTask = nil; cloudFetch = nil; backupSourceActivationTask = nil
+        // The cancelled subscription task's defer may have cleared importing.
+        if restoringBackup { importing = true }
+        guard await playbackHistory.flushPersistence() else {
+            throw NSError(domain: "LocalBackup", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: playbackHistory.persistenceError ?? "观看记录尚未写入存储，请稍后重试。"])
+        }
+        if categories.contains(.tmdb) {
+            await TMDBMatchStore.shared.prepareForBackupRestore()
+            await PlaybackTitleArtwork.shared.prepareForBackupRestore()
+        }
+        if !categories.isDisjoint(with: [.music, .accounts]) {
+            await musicSearch.prepareForBackupRestore()
+            await musicBrowse.prepareForBackupRestore()
+            await LXSourceLibrary.shared.prepareForBackupRestore()
+            await MusicExtensionLibrary.shared.prepareForBackupRestore()
+        }
+        if categories.contains(.music) {
+            MusicLibrary.shared.prepareForBackupRestore()
+            await MusicDownloadLibrary.shared.prepareForBackupRestore()
+        }
+        if !categories.isDisjoint(with: [.reading, .accounts]) {
+            NovelStore.shared.prepareForBackupMigration()
+            guard await NovelLibrary.prepareForBackupRestore() else {
+                throw NSError(domain: "LocalBackup", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "阅读进度尚未写入存储，请稍后重试。"])
+            }
+            await NovelSources.shared.prepareForBackupMigration()
+            await NovelRuntime.shared.prepareForBackupMigration()
+            await NovelBooks.shared.prepareForBackupMigration()
+        }
+        if !categories.isDisjoint(with: [.manga, .accounts]) {
+            MangaStore.shared.prepareForBackupMigration()
+            guard await MangaLibrary.prepareForBackupRestore() else {
+                throw NSError(domain: "LocalBackup", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "漫画进度尚未写入存储，请稍后重试。"])
+            }
+            await MangaSources.shared.invalidateForBackupRestore()
+        }
+        if !categories.isDisjoint(with: [.sources, .python, .accounts]) {
+            await ScriptRuntime.shared.prepareForBackupRestore()
+        }
+        #if os(iOS) || os(tvOS)
+        if !categories.isDisjoint(with: [.sources, .python, .accounts, .onlineSubtitles, .danmaku, .telegram]) {
+            try await EmbeddedNodeHost.shared.prepareForBackupRestore()
+        }
+        if !categories.isDisjoint(with: [.sources, .python, .accounts]) {
+            try await EmbeddedPythonHost.shared.prepareForBackupRestore()
+        }
+        #endif
+        #if os(iOS)
+        if categories.contains(.offlineModels) { await NativeLocalASRModels.shared.prepareForBackupRestore() }
+        if !categories.isDisjoint(with: [.settings, .onlineSubtitles, .danmaku]) { PlayerFontLibrary.prepareForBackupRestore() }
+        #endif
+    }
+    /// Re-read only selected local state. A valid restore must not depend on
+    /// subscription credentials, network availability, or source execution.
+    func reloadAfterBackupMigration(_ categories: Set<LocalBackupCategory>) async throws {
+        try await LocalBackupReload.complete([
+            { [self] in try reloadBackupPreferences(categories) },
+            {
+                if !categories.isDisjoint(with: [.reading, .accounts]) {
+                    try await LocalBackupReload.complete([
+                        { try await NovelSources.shared.reloadAfterBackupMigration() },
+                        { await NovelRuntime.shared.reloadAfterBackupMigration() },
+                        { await NovelBooks.shared.reloadAfterBackupMigration() },
+                        { NovelLibrary.finishBackupRestore(); NovelStore.shared.reloadAfterBackupMigration() },
+                    ])
+                }
+            },
+            { if categories.contains(.tmdb) { try await TMDBMatchStore.shared.reloadAfterBackup() } },
+            { [self] in
+                if !categories.isDisjoint(with: [.manga, .accounts]) {
+                    try await LocalBackupReload.complete([
+                        { try await MangaSources.shared.reloadAfterBackup() },
+                        { MangaLibrary.finishBackupRestore(); MangaStore.shared.reloadAfterBackup() },
+                    ])
+                }
+                if !categories.isDisjoint(with: [.sources, .settings, .manga, .accounts]) {
+                    MangaStore.shared.applyHiddenSources(hiddenSources)
+                }
+            },
+            { [self] in
+                if !categories.isDisjoint(with: [.music, .accounts]) {
+                    await LXSourceLibrary.shared.reloadAfterBackup()
+                    await MusicExtensionLibrary.shared.reloadAfterBackup()
+                }
+                if categories.contains(.music) {
+                    MusicLibrary.shared.reloadAfterBackup()
+                    await MusicDownloadLibrary.shared.reloadAfterBackup()
+                    music.reloadPlaybackPreferencesAfterBackup()
+                    musicSearch.reloadHistory()
+                }
+                if !categories.isDisjoint(with: [.music, .accounts]) {
+                    musicSearch.clear(); musicSearch.refreshSources()
+                    musicBrowse.resetAfterBackup()
+                }
+            },
+            {
+                #if os(iOS)
+                if categories.contains(.offlineModels) { await NativeLocalASRModels.shared.reloadAfterBackup() }
+                if !categories.isDisjoint(with: [.settings, .onlineSubtitles, .danmaku]) { PlayerFontLibrary.reloadAfterBackup() }
+                #endif
+            },
+            {
+                #if os(iOS) || os(tvOS)
+                if !categories.isDisjoint(with: [.sources, .python, .accounts]) {
+                    try await EmbeddedPythonHost.shared.reloadAfterBackup()
+                }
+                #endif
+            },
+            {
+                #if os(iOS) || os(tvOS)
+                if !categories.isDisjoint(with: [.sources, .python, .accounts, .onlineSubtitles, .danmaku, .telegram]) {
+                    try await EmbeddedNodeHost.shared.reloadAfterBackup()
+                }
+                #endif
+            },
+            {
+                if !categories.isDisjoint(with: [.sources, .python, .accounts]) {
+                    await ScriptRuntime.shared.finishBackupRestore()
+                }
+            },
+        ])
+        if !categories.isDisjoint(with: [.sources, .python, .settings, .accounts]) { rebuildSubscription() }
+        if !categories.isDisjoint(with: [.globalSearch, .sources, .python, .manga, .accounts]) {
+            searchModel.reset(); recommendationModel.reset()
+        }
+        LocalBackupReload.post(categories)
+    }
+    private func reloadBackupPreferences(_ categories: Set<LocalBackupCategory>) throws {
+        if !categories.isDisjoint(with: [.sources, .python]) {
+            invalidateSavedSubscriptions()
+            let decoder = JSONDecoder()
+            let entries = try defaults.data(forKey: "subscriptions").map { try decoder.decode([SubscriptionEntry].self, from: $0) } ?? []
+            let groups = try defaults.data(forKey: "localSourceGroups").map { try decoder.decode([String: LocalSourceGroup].self, from: $0) } ?? [:]
+            subscriptions = LocalSourcePolicy.normalized(entries, groups: groups)
+            localSourceGroups = groups
+            var copies: [String: Subscription] = [:]
+            for entry in subscriptions {
+                if let data = try? Data(contentsOf: Self.file(for: entry)),
+                   let value = try? decoder.decode(Subscription.self, from: data) { copies[entry.address] = value }
+            }
+            documents = copies
+            for entry in subscriptions where categories.contains((groups[entry.address] ?? .subscription) == .python ? .python : .sources) {
+                subscriptionErrors[entry.address] = nil; restoredLocalSources.remove(entry.address)
+            }
+        }
+        if !categories.isDisjoint(with: [.settings, .sources, .python]) {
+            subscriptionAutoUpdateEnabled = defaults.bool(forKey: SubscriptionUpdateFrequency.enabledKey)
+            subscriptionUpdateFrequency = defaults.string(forKey: SubscriptionUpdateFrequency.frequencyKey)
+                .flatMap(SubscriptionUpdateFrequency.init(rawValue:)) ?? .automatic
+            subscriptionUpdateFingerprints = defaults.data(forKey: "local.subscription.autoUpdate.fingerprints")
+                .flatMap { try? JSONDecoder().decode([String: SubscriptionUpdateFingerprint].self, from: $0) } ?? [:]
+            subscriptionUpdateSchedule.reloadAfterBackup()
+        }
+        if categories.contains(.settings) {
+            autoPlayNext = defaults.object(forKey: "autoPlayNextEpisode") as? Bool ?? true
+        }
+        if categories.contains(.telegram) { TelegramLibrary.shared.reload() }
+        if categories.contains(.following) { followedShows.reload() }
+        if !categories.isDisjoint(with: [.sources, .settings]) {
+            hiddenSources.adopt(playbackDefaults.stringArray(forKey: "hiddenSources.v1") ?? [])
+            sourceOrder.adopt(playbackDefaults.stringArray(forKey: "sourceOrder.v1") ?? [])
+            let enabled = playbackDefaults.bool(forKey: "sourceOrder.enabled")
+            if sourceOrder.enabled != enabled { sourceOrder.enabled = enabled }
+        }
+    }
     /// Favorites, Continue Watching, subscriptions and the viewer's hides and order follow them to their other
     /// devices. Continue Watching changes every few seconds while a video plays, so it waits longer between writes.
     private func setUpCloudSync() {
         guard let sync = cloudSync else { return }
         let favorites = favorites, history = playbackHistory, hidden = hiddenSources, order = sourceOrder
+        let followed = followedShows
+        sync.register("followedShows", current: { followed.syncValues }, apply: { followed.adopt($0) })
+        followed.onChange = { sync.changed("followedShows") }
         sync.register("favorites", current: { favorites.syncValues }, apply: { favorites.adopt($0) })
         sync.register("history", delay: .seconds(30), current: { Dictionary(history.entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) },
                       apply: { history.adopt($0.map(\.value)) })
@@ -1018,6 +1456,7 @@ import TVCore
         guard normalized != subscriptions || groups != localSourceGroups else { return }
         let kept = Set(next.map(\.address))
         for entry in subscriptions where !kept.contains(entry.address) {
+            if subscriptionStartupInput != nil { subscriptionStartupExcluded.insert(entry.address) }
             documents[entry.address] = nil; subscriptionErrors[entry.address] = nil
             try? FileManager.default.removeItem(at: Self.file(for: entry))
         }
@@ -1028,18 +1467,31 @@ import TVCore
         if subscriptions.contains(where: { $0.enabled && documents[$0.address] == nil }) { Task { await restoreSubscription() } }
     }
     /// Shows every enabled subscription that has a copy, merged in list order.
-    private func rebuildSubscription(resetting: Bool = true) {
+    private func rebuildSubscription(resetting: Bool = true,
+                                     preparedCatalog: SubscriptionStartupSnapshot.PreparedCatalog? = nil) {
         if resetting { cancelResume(); searchModel.reset(); recommendationModel.reset() }
-        let orderedEntries = managedSubscriptions(in: .subscription) + managedSubscriptions(in: .python)
-        var enabledDocuments = orderedEntries.filter(\.enabled).compactMap { documents[$0.address] }
-        #if os(iOS)
-        enabledDocuments = enabledDocuments.map(LocalEditionPolicy.importedCatalog)
-        #endif
+        let enabledDocuments: [Subscription]
+        if let preparedCatalog { enabledDocuments = preparedCatalog.enabledDocuments }
+        else {
+            let orderedEntries = managedSubscriptions(in: .subscription) + managedSubscriptions(in: .python)
+            let enabled = orderedEntries.filter(\.enabled).compactMap { documents[$0.address] }
+            #if os(iOS)
+            enabledDocuments = enabled.map(LocalEditionPolicy.importedCatalog)
+            #else
+            enabledDocuments = enabled
+            #endif
+        }
         let activeDanmakuSubscription = subscriptions.first {
             $0.enabled && localSourceGroups[$0.address] != .python
         }.flatMap { documents[$0.address] }
         CatPawDanmaku.configure(subscriptions: enabledDocuments, activeSubscription: activeDanmakuSubscription)
-        subscription = Subscription.merge(enabledDocuments)?.withCloudSources(extrasUnlocked ? cloudDocument : nil)
+        if let preparedCatalog {
+            #if os(iOS)
+            subscription = preparedCatalog.merged
+            #else
+            subscription = preparedCatalog.merged?.withCloudSources(extrasUnlocked ? cloudDocument : nil)
+            #endif
+        } else { subscription = Subscription.merge(enabledDocuments)?.withCloudSources(extrasUnlocked ? cloudDocument : nil) }
         let owners = Dictionary(subscriptions.compactMap { entry -> (URL, String)? in
             guard let document = documents[entry.address] else { return nil }
             return (PlaybackHistoryContext.sourceIdentity(document.origin), localSourceGroups[entry.address] == .python ? "" : entry.address)
@@ -1055,14 +1507,14 @@ import TVCore
             // Converts the visible JAR sources' likely classes while the app sits idle (issue #274).
             let visible = subscription.sites.filter { !hiddenSources.contains($0, origin: subscription.origin) }
             let origin = subscription.origin, spider = subscription.spiderURL
-            Task { await PluginConversionAhead.shared.schedule(sites: visible, origin: origin, spider: spider) }
+            if !restoringBackup { Task { await PluginConversionAhead.shared.schedule(sites: visible, origin: origin, spider: spider) } }
             #endif
         }
     }
     /// Fetches Yingxia's own subscription while a subscription works: at once when there is no copy, else
     /// every ten minutes at most. A failed fetch keeps the last copy.
     private func refreshCloudSources(force: Bool = false) {
-        guard extrasUnlocked, cloudFetch == nil else { return }
+        guard !restoringBackup, !backupRecoveryRequired, extrasUnlocked, cloudFetch == nil else { return }
         if !force, cloudDocument != nil, let fetched = cloudFetchedAt, Date.now.timeIntervalSince(fetched) < 600 { return }
         let http = http, persists = persistsChanges
         cloudFetch = Task { [weak self] in
@@ -1094,7 +1546,7 @@ import TVCore
         #endif
     }
     func searchVideos(_ title: String) {
-        guard let config = subscription ?? LocalSearchManga.catalog else { return }
+        guard let config = subscription ?? LocalSearchManga.catalog ?? TelegramSource.searchCatalog else { return }
         let keyword = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { return }
         let old = defaults.data(forKey: "videoSearchHistory").flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
@@ -1137,6 +1589,21 @@ import TVCore
         }
         let cloud = CloudFile(id: file.fileID, name: file.fileName, isFolder: false, size: file.size)
         playFile(cloud, in: CloudFilesFolder(drive: drive, id: file.folderID, name: file.folderName, files: [cloud]))
+    }
+
+    @PerceptionIgnored private var pushSourceCache: (revision: UInt64, sites: [Site])?
+    var pushSources: [Site] {
+        guard let config = subscription else { pushSourceCache = nil; return [] }
+        let candidates: [Site]
+        if let cached = pushSourceCache, cached.revision == subscriptionRevision { candidates = cached.sites }
+        else {
+            candidates = MediaPush.sources(config.sites)
+            pushSourceCache = (subscriptionRevision, candidates)
+        }
+        // Runtime availability remains live; only the whole-catalog name/key
+        // matching is reused. Hidden callable push services remain included.
+        let spider = config.spiderURL
+        return candidates.filter { $0.canBrowse(jarURL: spider) }
     }
 
     /// The Watch Now source row follows built-ins and the sources page's subscription order.
@@ -1255,13 +1722,12 @@ import TVCore
     /// The video and its episode list, for the player's episode buttons and the next episode.
     private func remember(_ video: Video, client: CatalogClient, for channel: Channel) {
         guard let context = channel.historyContext else { return }
-        if let data = try? JSONEncoder().encode(video) {
-            MediaCache.shared.store(data, for: "detail", kind: .catalog, scope: context.id, ttl: 6 * 3600, ticket: MediaCache.shared.ticket())
-        }
+        playbackCatalogCache.enqueue(video, scope: context.id)
         // The Episodes menu's short labels (#318): kept from the episode before on the same video, else worked out off the
         // main thread.
         let kept = playbackCatalog.flatMap { $0.video == video ? $0 : nil }
-        playbackCatalog = PlaybackCatalog(video: video, client: client, scope: context.id, labels: kept?.labels ?? [:], details: kept?.details ?? [:])
+        playbackCatalog = PlaybackCatalog(video: video, client: client, scope: context.id, labels: kept?.labels ?? [:],
+                                          details: kept?.details ?? [:], pushHistory: PlaybackHistoryPush(context: context, client: client))
         guard kept == nil else { return }
         let episodes = video.episodes
         Task { [weak self] in
@@ -1490,10 +1956,20 @@ import TVCore
 
     /// The source a watched title came from. Any enabled subscription can hold it: it is found by its own origin
     /// and original key. Nil for Cloud Files, and once the source is gone.
+    private func telegramHistoryChannel(_ context: PlaybackHistoryContext) -> TelegramChannelRecord? {
+        guard context.sourceKey.hasPrefix(TelegramSource.keyPrefix) else { return nil }
+        return TelegramLibrary.shared.records.first {
+            TelegramSource.keyPrefix + $0.id == context.sourceKey && $0.address == context.origin
+        }
+    }
+
     func historyClient(_ entry: PlaybackHistoryEntry) -> CatalogClient? {
         guard entry.context.libraryScope == historyScope, historySourceEnabled(entry.context) else { return nil }
         if entry.context.origin == LocalMediaLibrary.origin, let client = LocalMediaLibrary.shared.client(sourceKey: entry.context.sourceKey, videoID: entry.context.videoID) {
             return subscription.map { client.applying($0) } ?? client
+        }
+        if let record = telegramHistoryChannel(entry.context) {
+            return CatalogClient(site: TelegramSource.site(record.channel, title: record.title), origin: record.address)
         }
         guard entry.context.sourceKey != CloudFiles.sourceKey, let config = subscription,
               let site = config.sites.first(where: { PlaybackHistoryContext.sourceIdentity($0.origin(or: config.origin)) == PlaybackHistoryContext.sourceIdentity(entry.context.origin) && $0.sourceKey == entry.context.sourceKey })
@@ -1556,7 +2032,20 @@ import TVCore
             #endif
             // Plugin/API sources resolve an episode again. Direct-file APIs must refresh
             // their detail first so an expiring media address never becomes a resume shortcut.
-            var video = try await client.detail(entry.context.videoID, cached: site.type == 3 || site.type == 4)
+            let catalog = playbackCatalog
+            let isPushShare = PlaybackHistoryPush.matches(entry.context, client: client)
+            var cachedPush = catalog.flatMap { $0.pushHistory?.video(in: $0, for: entry.context, client: client) }
+            var video: Video
+            if let cachedPush {
+                video = cachedPush
+                Diagnostics.shared.record(.info, "player.startup", "entry=history request=\(startupRequest) stage=catalog-detail-reused")
+            } else if isPushShare && client.pushInput == nil {
+                // Older records sometimes retain only the complete original share as their video ID.
+                // Rebuild its input and flags from a fresh listing before calling the provider.
+                video = try await client.pushDetail(entry.context.videoID)
+                var seen = Set<String>()
+                client = client.withPushInput(entry.context.videoID, flags: video.episodes.map(\.flag).filter { seen.insert($0).inserted })
+            } else { video = try await client.detail(entry.context.videoID, cached: site.type == 3 || site.type == 4) }
             guard ownsHistoryResume(entry, request: request, previousPlayback: previousPlayback,
                                     subscriptionOrigin: subscriptionOrigin, selectedScope: selectedScope) else { return }
             guard var episode = entry.context.episode(in: video.episodes) else {
@@ -1566,12 +2055,14 @@ import TVCore
             do { channel = try await client.playback(episode) }
             catch {
                 try Task.checkCancellation()
+                if isPushShare, error is CancellationError { throw error }
                 guard ownsHistoryResume(entry, request: request, previousPlayback: previousPlayback,
                                         subscriptionOrigin: subscriptionOrigin, selectedScope: selectedScope) else { return }
                 // The HTML resolver already refetched its original page with
                 // a bounded deadline. Retrying its identical cached catalog
                 // doubles a failed/source-verification wait without new input.
-                if htmlResolution { throw error }
+                if htmlResolution || (isPushShare && cachedPush == nil) { throw error }
+                cachedPush = nil
                 video = try await client.detail(entry.context.videoID)
                 guard ownsHistoryResume(entry, request: request, previousPlayback: previousPlayback,
                                         subscriptionOrigin: subscriptionOrigin, selectedScope: selectedScope) else { return }
@@ -1588,6 +2079,7 @@ import TVCore
             let position: Double? = channel.playback?.reading != nil && mode == .resume && !entry.completed ? nil : entry.position(for: mode)
             let resolved = catalogChannel(channel, video: video.keepingPoster(entry.context.poster, headers: entry.context.posterHeaders),
                                           episode: episode, client: client, resumePosition: position)
+            if cachedPush != nil { playbackCatalog?.pushHistory = catalog?.pushHistory }
             completeHistoryResume(resolved, request: request)
         } catch {
             guard !(error is CancellationError), ownsHistoryResume(entry, request: request, previousPlayback: previousPlayback,
@@ -1700,6 +2192,7 @@ struct PlaybackCatalog {
     var labels: [Episode.ID: String] = [:]
     /// Resolution and size read from file names (4K · 5.2G, #620), shown under the episodes, by episode id.
     var details: [Episode.ID: String] = [:]
+    var pushHistory: PlaybackHistoryPush?
     var playlist: EpisodePlaylist { EpisodePlaylist(video.episodes) }
 }
 

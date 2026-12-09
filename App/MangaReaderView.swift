@@ -31,9 +31,9 @@ import TVCore
     var rotation: ReaderPageRotation = .upright
     var mode: MangaReaderMode {
         didSet {
+            ReaderModePreferences.save(mode, to: readerDefaults)
             if mode.paged {
                 preferredPagedMode = mode
-                readerDefaults.set(mode.rawValue, forKey: "reader.pageDirection")
             }
             if let catalog { catalog.setMode(mode) }
             else { MangaStore.shared.setMode(mode, for: comic) }
@@ -55,6 +55,7 @@ import TVCore
     private var closed = false
     private var saved = Date.distantPast
     private let catalog: LocalReadingSession?
+    private let migrationGeneration = MangaStore.shared.migrationGeneration
     private var requestID = UUID()
     private var chapterCrossesPages = false
 
@@ -65,10 +66,9 @@ import TVCore
         comic = reading.comic
         chapters = reading.chapters
         position = Position(chapter: reading.chapter, page: reading.page)
-        mode = catalog?.defaultMode ?? MangaStore.shared.mode(for: reading.comic)
-        let savedDirection = preferences.string(forKey: "reader.pageDirection").flatMap(MangaReaderMode.init(rawValue:))
-        if mode.paged { preferredPagedMode = mode }
-        else if let savedDirection, savedDirection.paged { preferredPagedMode = savedDirection }
+        let legacyMode = catalog?.defaultMode ?? MangaStore.shared.mode(for: reading.comic)
+        mode = ReaderModePreferences.mode(in: preferences, fallback: legacyMode)
+        preferredPagedMode = ReaderModePreferences.direction(in: preferences, mode: mode)
     }
 
     var single: Bool { chapters.isEmpty }
@@ -85,12 +85,15 @@ import TVCore
     func changeDirection(_ value: MangaReaderMode) {
         guard value.paged else { return }
         preferredPagedMode = value
-        readerDefaults.set(value.rawValue, forKey: "reader.pageDirection")
+        ReaderModePreferences.saveDirection(value, to: readerDefaults)
         if mode.paged { changeMode(value) }
     }
 
     func changeMode(_ value: MangaReaderMode) {
-        guard value != mode else { return }
+        guard value != mode else {
+            ReaderModePreferences.save(value, to: readerDefaults)
+            return
+        }
         let isInitialLoad = loaded.isEmpty && opening
         if !isInitialLoad { cancelOpening() }
         chapterPrefetch?.task.cancel(); chapterPrefetch = nil
@@ -385,6 +388,7 @@ import TVCore
     }
 
     func save(force: Bool) {
+        guard catalog != nil || MangaStore.shared.accepts(migrationGeneration) else { return }
         guard force || Date().timeIntervalSince(saved) > 1.5 else { return }
         saved = Date()
         if let catalog {

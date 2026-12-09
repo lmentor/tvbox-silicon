@@ -60,6 +60,10 @@ struct LocalAISubtitleSettingsView: View {
             if !config.canShareTranscriptionService { config.transcriptionUseTranslation = false }
         }
         .onDisappear { cancelTest(showStatus: false) }
+        .onReceive(NotificationCenter.default.publisher(for: LocalBackupReload.changed)) { note in
+            guard LocalBackupReload.includes(note, [.aiSubtitles]) else { return }
+            cancelTest(showStatus: false); config = LocalAISubtitlePreferences.load(); status = ""
+        }
     }
     private var translationFields: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -117,13 +121,18 @@ struct LocalAISubtitleSettingsView: View {
         }
     }
     private func save() {
-        do { try config.save(); status = "已保存，播放器将使用当前设置" }
+        do {
+            try config.save()
+            dismissAppKeyboard()
+            status = "已保存，播放器将使用当前设置"
+        }
         catch { status = error.localizedDescription }
     }
     private func test(_ kind: String) {
         guard !busy else { return }
         do { try config.validateTest(kind); try config.save() }
         catch { status = error.localizedDescription; return }
+        dismissAppKeyboard()
         let saved = config, ticket = UUID(); testTicket = ticket
         busy = true; status = "设置已保存，正在测试…"
         testJob = Task { @MainActor in

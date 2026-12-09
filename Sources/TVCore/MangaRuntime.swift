@@ -30,6 +30,7 @@ public actor MangaRuntime {
     }
     private var sessions: [String: Session] = [:]
     private var starting: [String: Task<Session, Error>] = [:]
+    private var startingTickets: [String: UUID] = [:]
 
     /// Loads a source's script on its own and describes it, without keeping it (for installing).
     public func inspect(code: String) async throws -> MangaSourceInfo {
@@ -43,10 +44,22 @@ public actor MangaRuntime {
     /// Drops a running source, e.g. after it was updated or removed.
     public func reset(_ key: String) {
         sessions.removeValue(forKey: key)?.script.close()
+        startingTickets[key] = nil
         starting.removeValue(forKey: key)?.cancel()
         pageLists = pageLists.filter { !$0.key.hasPrefix(key + "|") }
         detailsKept = detailsKept.filter { !$0.key.hasPrefix(key + "|") }
         exploreKept = exploreKept.filter { !$0.key.hasPrefix(key + "|") }
+    }
+
+    /// Backup file replacement waits for native profile writers to leave their
+    /// source threads, including a runtime that was still starting.
+    public func resetAndWait(_ key: String) async {
+        let running = sessions[key], startup = starting[key]
+        reset(key)
+        if let running { await running.script.closeAndWait() }
+        if let startup, case .success(let started) = await startup.result {
+            await started.script.closeAndWait()
+        }
     }
 
     func session(_ key: String) async throws -> Session {
@@ -54,13 +67,20 @@ public actor MangaRuntime {
         if let session = sessions[key], session.revision == installed.revision { return session }
         if let task = starting[key] { return try await task.value }
         sessions.removeValue(forKey: key)?.script.close()
+        let ticket = UUID()
         let task = Task { () throws -> Session in
-            let code = try MangaSources.shared.code(key)
-            return try await Self.start(key: key, code: code, revision: installed.revision)
+            let code = try await MangaSources.shared.code(key)
+            try Task.checkCancellation()
+            let session = try await Self.start(key: key, code: code, revision: PluginChecksum.sha256(Data(code.utf8)))
+            guard !Task.isCancelled else { await session.script.closeAndWait(); throw CancellationError() }
+            return session
         }
-        starting[key] = task
-        defer { starting[key] = nil }
+        startingTickets[key] = ticket; starting[key] = task
+        defer {
+            if startingTickets[key] == ticket { startingTickets[key] = nil; starting[key] = nil }
+        }
         let session = try await task.value
+        guard startingTickets[key] == ticket else { await session.script.closeAndWait(); throw CancellationError() }
         sessions[key] = session
         return session
     }
@@ -151,11 +171,11 @@ extension MangaRuntime {
     /// that pool admits a replacement source, including canceled or timed-out searches.
     public func searchGlobal(_ key: String, keyword: String, cursor: MangaCursor?) async throws -> MangaPage {
         try Task.checkCancellation()
-        guard let installed = MangaSources.shared.installed(key) else {
+        guard MangaSources.shared.installed(key) != nil else {
             throw TVError.unsupported(L10n.text("This comic source is no longer installed."))
         }
-        let code = try MangaSources.shared.code(key)
-        let session = try await Self.start(key: key, code: code, revision: installed.revision, cancellable: true)
+        let code = try await MangaSources.shared.code(key)
+        let session = try await Self.start(key: key, code: code, revision: PluginChecksum.sha256(Data(code.utf8)), cancellable: true)
         do {
             let page = try await Self.searchPage(session, keyword: keyword, cursor: cursor)
             await session.script.closeAndWait()
@@ -313,12 +333,13 @@ extension MangaRuntime {
     public func signInWithWebPage(_ key: String, url: URL, title: String, cookies: [HTTPCookie], localStorage: [String: String],
                                   request: MangaWebLoginRequest = MangaWebLoginRequest()) async throws -> Bool {
         try Task.checkCancellation()
-        guard let installed = MangaSources.shared.installed(key) else { throw TVError.unsupported("漫画站点已移除。") }
-        let code = try MangaSources.shared.code(key)
+        guard MangaSources.shared.installed(key) != nil else { throw TVError.unsupported("漫画站点已移除。") }
+        let code = try await MangaSources.shared.code(key)
+        guard let restored = MangaSources.shared.installed(key) else { throw TVError.unsupported("漫画站点已移除。") }
         let transaction = MangaWebLoginTransaction(key: key, cookies: cookies, localStorage: localStorage)
         let profile = FileManager.default.temporaryDirectory.appendingPathComponent("manga-login-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: profile) }
-        let session = try await Self.start(key: key, code: code, revision: installed.revision, cancellable: true,
+        let session = try await Self.start(key: key, code: code, revision: restored.revision, cancellable: true,
                                            webLogin: transaction, profileOverride: profile)
         do {
             guard let page = session.info.signInPage, let declared = URL(string: page),
@@ -334,7 +355,7 @@ extension MangaRuntime {
             await session.script.closeAndWait()
             try Task.checkCancellation()
             guard accepted else { return false }
-            try request.commit { try MangaSources.shared.commitLogin(installed) { try transaction.commit() } }
+            try request.commit { try MangaSources.shared.commitLogin(restored) { try transaction.commit() } }
             refreshExplore(key)
             return true
         } catch {
@@ -393,8 +414,8 @@ extension MangaRuntime {
         if let retained = sessions[key], retained.revision == installed.revision {
             return ImageLease(session: retained, transient: false)
         }
-        let code = try MangaSources.shared.code(key)
-        let isolated = try await Self.start(key: key, code: code, revision: installed.revision, cancellable: true)
+        let code = try await MangaSources.shared.code(key)
+        let isolated = try await Self.start(key: key, code: code, revision: PluginChecksum.sha256(Data(code.utf8)), cancellable: true)
         return ImageLease(session: isolated, transient: true)
     }
 

@@ -22,15 +22,15 @@ extension Store {
     private var artworkURL: URL?
     private var artwork: MPMediaItemArtwork?
     private var artworkTask: Task<Void, Never>?
+    private var publishedState: State?
 
     private init(store: Store) {
         self.store = store
-        update()
         observe()
     }
 
-    /// What the Now Playing info depends on. The position is read when it is written, not
-    /// watched: the system runs the clock on from the elapsed time and the rate.
+    /// The system extrapolates elapsed time. Only a change of lyric or playback state
+    /// needs another metadata publication.
     private struct State: Equatable {
         var track: String?
         var phase: MusicPlaybackSession.Phase
@@ -42,32 +42,44 @@ extension Store {
         var timeline: UUID
         var activePlayback: Bool
         var video: Bool
+        var lyric: String?
     }
 
     private var state: State {
         let music = store.music
+        var lyric: String?
+        if store.playing == nil, let index = music.currentLyric, let line = music.lyrics?.lines[index].text,
+           !line.isEmpty { lyric = line }
         return State(track: music.track?.id, phase: music.phase, duration: music.duration, index: music.queue?.index,
                      count: music.queue?.tracks.count ?? 0, canAdvance: music.canAdvance,
                      seeking: music.seekingTo, timeline: music.timelineRevision,
-                     activePlayback: music.keepsNowPlayingActive, video: store.playing != nil)
+                     activePlayback: music.keepsNowPlayingActive, video: store.playing != nil, lyric: lyric)
     }
 
     private func observe() {
-        withPerceptionTracking { _ = state } onChange: { [weak self] in
-            Task { @MainActor [weak self] in self?.update(); self?.observe() }
+        let snapshot = withPerceptionTracking { state } onChange: { [weak self] in
+            Task { @MainActor [weak self] in self?.observe() }
         }
+        if snapshot != publishedState { update() }
     }
 
     private func update() {
+        let snapshot = state
+        publishedState = snapshot
         let music = store.music, center = MPNowPlayingInfoCenter.default()
         guard let track = music.track, store.playing == nil else {
+            // Music no longer owns Now Playing. Retire its cover request and
+            // decoded bitmap even while another player's metadata is active.
+            loadArtwork(nil)
             if active {
                 active = false
                 commandRevision = UUID()
                 for (command, target) in targets { command.removeTarget(target) }
                 targets = []
-                center.nowPlayingInfo = nil
-                center.playbackState = .stopped
+                if center.nowPlayingInfo?[MPNowPlayingInfoPropertyMediaType] as? UInt == MPNowPlayingInfoMediaType.audio.rawValue {
+                    center.nowPlayingInfo = nil
+                    center.playbackState = .stopped
+                }
             }
             return
         }
@@ -79,7 +91,7 @@ extension Store {
 
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
-            MPMediaItemPropertyArtist: track.artistLine,
+            MPMediaItemPropertyArtist: snapshot.lyric ?? track.artistLine,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: music.seekingTo ?? music.position,
             MPNowPlayingInfoPropertyPlaybackRate: music.phase == .playing && music.seekingTo == nil ? 1.0 : 0.0,
@@ -101,7 +113,7 @@ extension Store {
 
     private func loadArtwork(_ url: URL?) {
         artworkURL = url; artwork = nil
-        artworkTask?.cancel()
+        artworkTask?.cancel(); artworkTask = nil
         guard let url else { return }
         artworkTask = Task { [weak self] in
             guard let bitmap = await PosterPalette.image(url), !Task.isCancelled, let self, self.artworkURL == url else { return }
@@ -152,7 +164,7 @@ extension Store {
         let music = store.music
         switch action {
         case .play:
-            if music.phase != .playing && music.phase != .loading { music.toggle() }
+            if music.phase == .paused || music.failure != nil { music.toggle() }
         case .pause: music.pause()
         case .toggle: music.toggle()
         case .next: if music.canAdvance { music.next() }

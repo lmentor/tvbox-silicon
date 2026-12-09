@@ -17,7 +17,7 @@ extension Site {
     /// TVBox's `hide: 1` keeps a search-only source out of the source lists.
     public var hidden: Bool { raw["hide"]?.int == 1 }
     public func canBrowse(jarURL: URL?) -> Bool {
-        if isCloudFiles { return true }
+        if isCloudFiles || isTelegram { return true }
         let jarURL = spider(or: jarURL)
         if native { return true }
         if runsLitePort { return true }
@@ -54,11 +54,14 @@ public struct SearchSourceResult: Identifiable, Sendable {
     /// The first retained match may come from a later page after title filtering.
     public let pageNumber: Int
     public let unfilteredPageFingerprint: String?
+    /// The source may only index traditional titles; later pages must use the same query.
+    public let requestKeyword: String?
     public var id: String { site.id }
     public init(site: Site, page: CatalogPage?, error: String?, mangaPage: MangaPage? = nil,
-                pageNumber: Int = 1, unfilteredPageFingerprint: String? = nil) {
+                pageNumber: Int = 1, unfilteredPageFingerprint: String? = nil, requestKeyword: String? = nil) {
         self.site = site; self.page = page; self.error = error; self.mangaPage = mangaPage
         self.pageNumber = pageNumber; self.unfilteredPageFingerprint = unfilteredPageFingerprint
+        self.requestKeyword = requestKeyword
     }
 }
 
@@ -68,8 +71,15 @@ public struct SearchVideoResult: Identifiable, Sendable {
     public let site: Site
     public let video: Video
     public let id: String
+    /// The aggregate remains the search/filter owner; the card carries the real
+    /// channel for its badge, detail request, playback and history.
+    public let searchSourceID: String
     public init(site: Site, video: Video) {
-        self.site = site; self.video = video
+        searchSourceID = site.id
+        if site.key == TelegramSource.aggregateKey {
+            self.site = TelegramSource.resultSite(for: video, aggregate: site)
+            self.video = TelegramSource.resultVideo(video)
+        } else { self.site = site; self.video = video }
         id = "\(site.id.utf8.count):\(site.id)\(video.id)"
     }
 }
@@ -86,6 +96,8 @@ public enum GlobalSearch {
         guard !keyword.isEmpty, !Task.isCancelled else { return }
         let eligible = sites.filter { $0.searchable && $0.canBrowse(jarURL: jarURL) }
         let began = ContinuousClock.now
+        let diagnostic = SearchRunDiagnostics(sites: eligible)
+        defer { diagnostic.finish(cancelled: Task.isCancelled) }
         let runtimeCounts = Dictionary(grouping: eligible, by: lane).mapValues(\.count)
         Diagnostics.shared.record(.info, "search", "begin sources=\(eligible.count) skipped=\(sites.count - eligible.count) runtimes=\(runtimeCounts)")
         defer { Diagnostics.shared.record(.info, "search", "end elapsed=\(began.duration(to: .now)) cancelled=\(Task.isCancelled)") }
@@ -93,9 +105,15 @@ public enum GlobalSearch {
         let limits = SearchScheduler.runtimeLimits.mapValues { min($0, width) }
         await SearchScheduler.search(sites: eligible, maximumConcurrent: width, limits: limits,
                                      lane: lane, operation: { site in
-            if let custom = await customSearch?(site) { return custom }
-            return await fetchPage(site: site, origin: origin, jarURL: jarURL, keyword: keyword, page: 1,
-                                   http: http, retryFailures: retryFailures, deadlineSeconds: deadlineSeconds)
+            diagnostic.started(site, lane: String(describing: lane(site)))
+            let result: SearchSourceResult
+            if let custom = await customSearch?(site) { result = custom }
+            else {
+                result = await fetchPage(site: site, origin: origin, jarURL: jarURL, keyword: keyword, page: 1,
+                                         http: http, retryFailures: retryFailures, deadlineSeconds: deadlineSeconds)
+            }
+            diagnostic.completed(site, failed: result.error != nil)
+            return result
         }, onResult: onResult)
     }
 
@@ -139,7 +157,8 @@ public enum GlobalSearch {
             group.addTask {
                 do {
                     try Task.checkCancellation()
-                    let page = try await CatalogClient(site: site, origin: origin, http: http, jarURL: jarURL)
+                    let requestSite = TelegramSource.withSearchBudget(site, seconds: seconds)
+                    let page = try await CatalogClient(site: requestSite, origin: origin, http: http, jarURL: jarURL)
                         .list(category: nil, query: keyword, page: page, recordHealth: false)
                     try Task.checkCancellation()
                     return .page(page)
@@ -148,9 +167,14 @@ public enum GlobalSearch {
                     return .failure(error)
                 }
             }
-            group.addTask {
-                do { try await Task.sleep(for: .seconds(seconds)); return .expired }
-                catch { return .cancelled }
+            // The aggregate owns its deadline and returns completed channels after
+            // canceled MTProto requests drain. A second timer here would discard
+            // those matches solely because native cancellation takes longer.
+            if site.key != TelegramSource.aggregateKey {
+                group.addTask {
+                    do { try await Task.sleep(for: .seconds(seconds)); return .expired }
+                    catch { return .cancelled }
+                }
             }
             let first = await group.next() ?? .cancelled
             group.cancelAll()

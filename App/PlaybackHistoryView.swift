@@ -30,7 +30,7 @@ struct PlaybackHistoryView: View {
     @State private var mangaRequest: UUID?
     @State private var preparingMangaID: String?
     @State private var mangaFailure: String?
-    @AppStorage("local.library.historyLayout") private var layout = "list"
+    @AppStorage(LocalVideoLayout.historyKey) private var layout: LocalVideoLayout = .list
     private var history: PlaybackHistory { store.playbackHistory }
     private var entries: [WatchingHistoryItem] {
         let videos = store.visibleHistory.map(WatchingHistoryItem.video)
@@ -58,17 +58,18 @@ struct PlaybackHistoryView: View {
                             EmptyPage(symbol: AppSection.history.icon, title: "你的观看旅程即将开始",
                                       message: "播放或阅读后，这里会自动记录观看和漫画阅读进度。",
                                       action: "浏览站点", actionSymbol: AppSection.sites.icon, perform: { if canInteract { store.section = .sites } })
-                        } else if layout == "horizontal" {
-                            LazyVGrid(columns: Layout.posterColumns, spacing: Layout.gridRowSpacing) {
+                        } else if layout != .list {
+                            LazyVGrid(columns: posterColumns, spacing: Layout.gridRowSpacing) {
                                 ForEach(entries) { item in
                                     WithPerceptionTracking {
                                         switch item {
-                                        case .video(let entry): WatchingHistoryCard(entry: entry)
+                                        case .video(let entry): WatchingHistoryCard(entry: entry, landscape: layout == .landscape)
                                         case .manga(let progress): mangaCard(progress)
                                         }
                                     }
                                 }
                             }
+                            .environment(\.mangaLandscapePosters, layout == .landscape)
                         } else {
                             LazyVStack(spacing: 12) {
                                 ForEach(entries) { item in
@@ -111,6 +112,12 @@ struct PlaybackHistoryView: View {
         #endif
     }
 
+    private var posterColumns: [GridItem] {
+        layout == .landscape
+            ? [GridItem(.adaptive(minimum: max(160, Layout.posterMin)), spacing: Layout.gridSpacing, alignment: .top)]
+            : Layout.posterColumns
+    }
+
     private func resume(_ entry: PlaybackHistoryEntry, mode: PlaybackResumeMode = .resume) {
         guard canInteract else { return }
         cancelMangaPreparation()
@@ -133,10 +140,11 @@ struct PlaybackHistoryView: View {
         Group {
             Button {
                 guard canInteract else { return }
-                layout = layout == "list" ? "horizontal" : "list"
+                layout = layout.next
             } label: {
-                Image(systemName: layout == "list" ? "square.grid.2x2" : "list.bullet")
-            }.controlButton().accessibilityLabel(layout == "list" ? "切换为横排" : "切换为列表")
+                Image(systemName: layout.next.symbol)
+            }.controlButton().accessibilityLabel("切换为" + layout.next.title)
+                .accessibilityValue(layout.title).accessibilityIdentifier("history.layout")
             Button {
                 guard canInteract else { return }
                 captureClearSelection()
@@ -285,6 +293,7 @@ struct WatchingHistoryCard: View {
     @Environment(\.isLocalPageActive) private var isPageActive
     #endif
     let entry: PlaybackHistoryEntry
+    var landscape = false
 
     private var canInteract: Bool {
         #if os(iOS)
@@ -296,7 +305,7 @@ struct WatchingHistoryCard: View {
 
     var body: some View {
         WithPerceptionTracking {
-            Button { resume() } label: { HistoryCardLabel(entry: entry, details: true) }
+            Button { resume() } label: { HistoryCardLabel(entry: entry, details: true, landscape: landscape) }
                 .cardButton()
                 .accessibilityIdentifier("history.resume." + entry.context.videoID)
                 .overlay(alignment: .topTrailing) {
@@ -338,6 +347,7 @@ struct HistoryCardLabel: View {
     @AppStorage(HistoryFileDetails.key) private var showsFileDetails = false
     let entry: PlaybackHistoryEntry
     var details = false
+    var landscape = false
 
     var body: some View { WithPerceptionTracking { cardLabel } }
 
@@ -350,19 +360,29 @@ struct HistoryCardLabel: View {
 
     private var cardLabel: some View {
         VStack(alignment: centredCaptions ? .center : .leading, spacing: 8) {
-            Color.clear.aspectRatio(2.0 / 3.0, contentMode: .fit)
+            Color.clear.aspectRatio(landscape ? 16.0 / 9.0 : 2.0 / 3.0, contentMode: .fit)
                 .overlay { WithPerceptionTracking { HistoryPoster(entry: entry) } }
                 .coverOverlay(alignment: .bottom) {
                     WithPerceptionTracking {
                         if entry.duration > 0 {
                             // White on the artwork, as in the TV app: the accent is near-black in light mode.
-                            GeometryReader { proxy in
-                                WithPerceptionTracking {
-                                    Capsule().fill(.white.opacity(0.25))
-                                        .overlay(alignment: .leading) { WithPerceptionTracking { Capsule().fill(.white).frame(width: proxy.size.width * entry.progress) } }
+                            VStack(spacing: 4) {
+                                HStack(spacing: 4) {
+                                    Text(EpisodeSkipSettings.formatTime(entry.position))
+                                    Spacer(minLength: 2)
+                                    Text("\(Int(entry.progress * 100))%")
                                 }
-                            }
-                            .frame(height: 5).padding(10)
+                                .font(.caption2.weight(.medium)).monospacedDigit().foregroundStyle(.white)
+                                .lineLimit(1).minimumScaleFactor(0.75)
+                                .shadow(color: .black.opacity(0.75), radius: 2, x: 0, y: 1)
+                                GeometryReader { proxy in
+                                    WithPerceptionTracking {
+                                        Capsule().fill(.white.opacity(0.25))
+                                            .overlay(alignment: .leading) { WithPerceptionTracking { Capsule().fill(.white).frame(width: proxy.size.width * entry.progress) } }
+                                    }
+                                }
+                                .frame(height: 5)
+                            }.padding(10)
                         }
                     }
                 }

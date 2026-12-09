@@ -8,7 +8,7 @@ public final class MediaCache: @unchecked Sendable {
     /// Posted after an explicit removal releases the disk-cache lock. Mounted
     /// artwork views can refresh even when their URL and headers did not change.
     public static let invalidated = Notification.Name("yingxia.media-cache.invalidated")
-    public enum Kind: String, Codable, Sendable { case artwork, danmaku, lookup, catalog }
+    public enum Kind: String, Codable, Sendable { case artwork, danmaku, lookup, catalog, metadata }
     public struct Ticket: Sendable { fileprivate let generation: UInt64 }
     public struct Summary: Sendable {
         public let bytes: Int
@@ -16,6 +16,7 @@ public final class MediaCache: @unchecked Sendable {
         public let danmaku: Int
         public let lookups: Int
         public let catalogs: Int
+        public let metadata: Int
     }
     private struct Entry: Codable {
         let kind: Kind
@@ -115,7 +116,8 @@ public final class MediaCache: @unchecked Sendable {
             prune(now: now); persist()
             return Summary(bytes: entries.values.reduce(0) { $0 + $1.bytes }, artwork: entries.values.filter { $0.kind == .artwork }.count,
                            danmaku: entries.values.filter { $0.kind == .danmaku }.count, lookups: entries.values.filter { $0.kind == .lookup }.count,
-                           catalogs: entries.values.filter { $0.kind == .catalog }.count)
+                           catalogs: entries.values.filter { $0.kind == .catalog }.count,
+                           metadata: entries.values.filter { $0.kind == .metadata }.count)
         }
     }
     private func erase(_ key: String) { entries[key] = nil; try? FileManager.default.removeItem(at: root.appending(path: key)) }
@@ -124,7 +126,17 @@ public final class MediaCache: @unchecked Sendable {
         // Lookup scope is a work, not an episode. Retain only the last 20 successful work mappings.
         let lookups = entries.filter { $0.value.kind == .lookup }.sorted { $0.value.used > $1.value.used }
         for (key, _) in lookups.dropFirst(20) { erase(key) }
+        // TMDB responses share the total budget, with their own smaller working set.
+        let metadata = entries.filter { $0.value.kind == .metadata }.sorted { $0.value.used > $1.value.used }
+        var metadataBytes = 0
+        for (index, entry) in metadata.enumerated() {
+            metadataBytes += entry.value.bytes
+            if index >= 256 || metadataBytes > 32 * 1024 * 1024 { erase(entry.key) }
+        }
         var size = entries.values.reduce(0) { $0 + $1.bytes }
+        // Most writes stay within budget. Sorting every entry still hashes the
+        // often-long history scope repeatedly, even when no entry can be evicted.
+        guard size > budget else { return }
         let evictionOrder = entries.sorted {
             let left = frequentScopes.contains($0.value.scope), right = frequentScopes.contains($1.value.scope)
             return left == right ? $0.value.used < $1.value.used : !left

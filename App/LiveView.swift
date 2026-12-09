@@ -134,6 +134,7 @@ struct ChannelListView: View {
     @State private var group: String?
     @State private var loading = false
     @State private var loaded = false
+    @State private var reloadID = UUID()
     @State private var error: String?
     private var waiting: Bool { channels.isEmpty && error == nil && (loading || !loaded) }
     private var groups: [String] { Array(Set(channels.map(\.group))).sorted() }
@@ -145,8 +146,8 @@ struct ChannelListView: View {
             #if os(tvOS)
             TVChannelGuide(source: source, channels: channels, query: $query, group: $group,
                            loading: waiting, refreshing: loading, error: error,
-                           reload: { Task { await load() } })
-                .task(id: source.id) { if !loaded { await load() } }
+                           reload: reload)
+                .task(id: source.id + reloadID.uuidString) { if !loaded { await load() } }
             #else
             ScrollView {
                 WithPerceptionTracking {
@@ -155,7 +156,7 @@ struct ChannelListView: View {
                             #if os(tvOS)
                             HStack {
                                 Spacer()
-                                Button { Task { await load() } } label: { Label(L10n.text("Refresh"), systemImage: "arrow.clockwise") }
+                                Button { reload() } label: { Label(L10n.text("Refresh"), systemImage: "arrow.clockwise") }
                                     .controlButton().disabled(loading)
                             }
                             #endif
@@ -169,7 +170,7 @@ struct ChannelListView: View {
                                     title: L10n.text("Unable to Load Channels"),
                                     message: L10n.text("Try again, or choose another source to keep watching."),
                                     details: error,
-                                    retry: { Task { await load() } },
+                                    retry: reload,
                                     goBack: { dismiss() },
                                     busy: loading
                                 ).padding(.vertical, 24).tvFocusSection()
@@ -190,8 +191,8 @@ struct ChannelListView: View {
             }
             .screenBackdrop()
             .catalogSearchable(text: $query, prompt: L10n.text("Search channels")).screenTitle(source.name)
-            .toolbar { WithPerceptionTracking {  Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }.disabled(loading).accessibilityLabel(L10n.text("Refresh"))   }}
-            .task(id: source.id) { if !loaded { await load() } }
+            .toolbar { WithPerceptionTracking {  Button { reload() } label: { Image(systemName: "arrow.clockwise") }.disabled(loading).accessibilityLabel(L10n.text("Refresh"))   }}
+            .task(id: source.id + reloadID.uuidString) { if !loaded { await load() } }
             #endif
         }
     }
@@ -212,11 +213,23 @@ struct ChannelListView: View {
             Text(L10n.text("Channels: %lld", filtered.count)).font(.caption).foregroundStyle(.secondary)
         }
     }
+    private func reload() {
+        loaded = false
+        reloadID = UUID()
+    }
+
     private func load() async {
-        guard !loading else { return }
+        guard !Task.isCancelled else { return }
         loading = true; error = nil
-        defer { loading = false; if !Task.isCancelled { loaded = true } }
-        do { channels = try await HTTPClient().channels(source); if let group, !groups.contains(group) { self.group = nil } }
+        // Refreshes share the view's task lifetime. A cancelled request may
+        // finish after a replacement starts, so only the current task settles UI.
+        defer { if !Task.isCancelled { loading = false; loaded = true } }
+        do {
+            let found = try await HTTPClient().channels(source)
+            guard !Task.isCancelled else { return }
+            channels = found
+            if let group, !groups.contains(group) { self.group = nil }
+        }
         catch is CancellationError { }
         catch {
             guard !Task.isCancelled else { return }

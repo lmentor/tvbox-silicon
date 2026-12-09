@@ -58,49 +58,65 @@ public actor PlaybackTitleArtwork {
 
     public func logo(for request: Request) async throws -> URL? {
         try Task.checkCancellation()
-        guard request.allowed else { return nil }
+        guard request.allowed, let revision = await store.operationRevision() else { return nil }
         let choice = await store.choice(for: request.matchKey)
         try Task.checkCancellation()
         let existing = await store.answer(for: request.matchKey)
         try Task.checkCancellation()
+        guard await store.isCurrent(revision) else { throw CancellationError() }
         switch choice {
-        case .none?: return try await currentLogo(nil, for: request, choice: choice)
+        case .none?: return try await currentLogo(nil, for: request, choice: choice, revision: revision)
         case .work(let type, let id, let season)?:
             if let details = existing?.details, details.mediaType == type, details.id == id,
                type != .tv || details.season?.number == season {
-                return try await currentLogo(details.logo, for: request, choice: choice)
+                return try await currentLogo(details.logo, for: request, choice: choice, revision: revision)
             }
-            let key = "work|\(TMDBServiceSettings.identity)|\(request.match.language)|\(type.rawValue)|\(id)|\(season ?? -1)"
+            let key = "\(revision)|work|\(TMDBServiceSettings.identity)|\(request.match.language)|\(type.rawValue)|\(id)|\(season ?? -1)"
             let session = session, language = request.match.language
             let resolved = try await resolve(key: key) {
                 let details = try await TMDBMatch.details(type, id: id, season: season, language: language, session: session)
                 return Resolution(logo: PosterPresentation.imageURL(details.logo), answer: nil)
             }
-            return try await currentLogo(resolved.logo, for: request, choice: choice)
+            return try await currentLogo(resolved.logo, for: request, choice: choice, revision: revision)
         case nil: break
         }
         // Reading the exact key used by the detail page also respects a known missing logo.
-        if let existing { return try await currentLogo(existing.details?.logo, for: request, choice: choice) }
+        if let existing { return try await currentLogo(existing.details?.logo, for: request, choice: choice, revision: revision) }
         let session = session, match = request.match
-        let resolved = try await resolve(key: request.titleKey) {
+        let resolved = try await resolve(key: revision.uuidString + "|" + request.titleKey) {
             let answer = try await TMDBMatch.lookup(match, session: session, progress: { _ in })
             return Resolution(logo: PosterPresentation.imageURL(answer.details?.logo), answer: answer)
         }
         try Task.checkCancellation()
+        guard await store.isCurrent(revision) else { throw CancellationError() }
         // A manual choice made during this request remains the source of truth.
         guard await store.choice(for: request.matchKey) == nil else { return try await logo(for: request) }
         try Task.checkCancellation()
-        if let answer = resolved.answer { await store.save(answer, for: request.matchKey) }
+        if let answer = resolved.answer, await store.save(answer, for: request.matchKey, revision: revision) == false { throw CancellationError() }
         try Task.checkCancellation()
-        return try await currentLogo(resolved.logo, for: request, choice: choice)
+        return try await currentLogo(resolved.logo, for: request, choice: choice, revision: revision)
     }
 
-    private func currentLogo(_ logo: URL?, for request: Request, choice: TMDBMatchStore.Choice?) async throws -> URL? {
+    private func currentLogo(_ logo: URL?, for request: Request, choice: TMDBMatchStore.Choice?, revision: UUID) async throws -> URL? {
         try Task.checkCancellation()
+        guard await store.isCurrent(revision) else { throw CancellationError() }
         let latest = await store.choice(for: request.matchKey)
         try Task.checkCancellation()
+        guard await store.isCurrent(revision) else { throw CancellationError() }
         guard latest == choice else { return try await self.logo(for: request) }
         return PosterPresentation.imageURL(logo)
+    }
+
+    /// The match store is already gated; drop network/cache owners before its
+    /// settings and manual mappings are replaced. No new request is started.
+    public func prepareForBackupRestore() async {
+        let pending = Array(flights.values)
+        flights.removeAll(); cache.removeAll()
+        for flight in pending {
+            flight.task.cancel()
+            for waiter in flight.waiters.values { waiter.resume(throwing: CancellationError()) }
+        }
+        for flight in pending { await flight.task.value }
     }
 
     private func resolve(key: String, load: @escaping @Sendable () async throws -> Resolution) async throws -> Resolution {
